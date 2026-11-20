@@ -1,6 +1,7 @@
 """Recompute per-shape coverage and timing from immutable benchmark receipts."""
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -59,12 +60,16 @@ def good(task, directory, identity, runtime):
         return None
     case, schedule, seed = entry_key(task)
     mode = "cmodel" if runtime == "cmodel" else f"pcie-{task['block']}"
-    result = read(directory / "runs" / case / schedule / f"seed-{seed}" / mode / "receipt.json")
+    location = directory / "runs" / case / schedule / f"seed-{seed}" / mode
+    result = read(location / "receipt.json")
     if (result["status"], result["runtime"], entry_key(result), result["identity_sha256"]) != (
             "passed", runtime, entry_key(task), identity):
         raise ValueError(f"receipt identity mismatch for {task}")
     if result["block"] != task["block"]:
         raise ValueError(f"worker receipt has a different block for {task}")
+    for name, digest in result.get("artifact", {}).get("validated_sources", {}).items():
+        if sha256((location / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"generated source differs from its receipt in {location}: {name}")
     if not result["initial"]["passed"]:
         raise ValueError(f"numerical acceptance failed for {task}")
     if runtime == "cmodel" and "sample_us" in result:
@@ -85,7 +90,10 @@ def quantile(values, q):
 
 
 def measure(directory, cases, blocks):
-    identity = read(directory / "provenance.json")["sha256"]
+    provenance = read(directory / "provenance.json")
+    identity = provenance["sha256"]
+    if sha256(json.dumps(provenance["identity"], sort_keys=True).encode()).hexdigest() != identity:
+        raise ValueError("run identity differs from its registered fingerprint")
     if len(set(blocks)) != len(blocks):
         raise ValueError("select distinct board blocks")
     cmodel = read_index(directory / "cmodel-index.json", "cmodel")
@@ -238,6 +246,10 @@ def archive(directory, output, blocks):
     """Keep raw numerical/timing receipts and the plans needed to recompute the tables."""
     with tarfile.open(output, "x:gz") as tar:
         tar.add(directory / "provenance.json", arcname="provenance.json")
+        for filename in ("board-recovery.json", "cmodel-comparison.json"):
+            metadata = directory / filename
+            if metadata.is_file():
+                tar.add(metadata, arcname=filename)
         attempts = {}
         for name in ("cmodel-index.json", *(f"pcie-index-{block}.json" for block in blocks)):
             tar.add(directory / name, arcname=name)
@@ -262,7 +274,7 @@ def archive(directory, output, blocks):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path)
-    parser.add_argument("--blocks", nargs="+", type=int, default=[0])
+    parser.add_argument("--blocks", nargs="*", type=int, help="select board blocks; omit to read all indexed blocks")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--catalog", action="store_true")
     parser.add_argument("--archive", type=Path)
@@ -273,9 +285,12 @@ def main():
         return
     if args.directory is None:
         parser.error("provide a run directory")
-    result = measure(args.directory, cases, args.blocks)
+    blocks = args.blocks
+    if blocks is None:
+        blocks = sorted(int(path.stem.removeprefix("pcie-index-")) for path in args.directory.glob("pcie-index-*.json"))
+    result = measure(args.directory, cases, blocks)
     if args.archive:
-        archive(args.directory, args.archive, args.blocks)
+        archive(args.directory, args.archive, blocks)
     if args.json:
         print(json.dumps(result, indent=2, allow_nan=False))
     else:

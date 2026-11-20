@@ -18,7 +18,7 @@ export PPL_PROJECT_ROOT=/absolute/path/to/ppl-sdk
 mkdir -p "$HOME/tmp"
 out=$(mktemp -d "$HOME/tmp/tpu-benchmark.XXXXXXXX")
 ./tpu_benchmark/env.sh list --family gqa_prefill
-./tpu_benchmark/env.sh cmodel --out "$out" --jobs 6
+./tpu_benchmark/env.sh cmodel --out "$out" --jobs 6 --timeout 900
 ```
 
 实板运行读取同一输出目录中的匹配 CModel 回执。默认目标为设备 0，队列文件由本机运行环境提供。每份驻留程序默认执行 16 次预热和 64 次计时，完整调用默认 2 次预热和 7 次计时。
