@@ -1,0 +1,433 @@
+{
+  "version": "1.0",
+  "seeds": [
+    73,
+    2026
+  ],
+  "sources": {
+    "flashinfer_trace": {
+      "url": "https://huggingface.co/datasets/flashinfer-ai/flashinfer-trace",
+      "revision": "da915083d4c7c5e61aa3005e3d17ae488e0fc71c"
+    },
+    "deepbench": {
+      "url": "https://github.com/baidu-research/DeepBench",
+      "revision": "da81ba7820739e2e506dc27f382d15be5479f98f",
+      "path": "code/kernels/conv_problems.h",
+      "row_order": "W,H,Ci,B,Co,S,R,padW,padH,strideW,strideH",
+      "sha256": "e7a9398e2d1be80c9ce5caf4cb3f7b6967c3ce842627daedadc4446dfcf3604a"
+    },
+    "tritonbench": {
+      "url": "https://github.com/meta-pytorch/tritonbench",
+      "revision": "1bf697fc6096acac88150e467665a03f937a813f",
+      "path": "tritonbench/operators/gemm/operator.py"
+    }
+  },
+  "families": {
+    "gemm": {
+      "phase": "projection",
+      "tier": "core",
+      "axes": [
+        "M",
+        "N",
+        "K"
+      ],
+      "precision": [
+        "fp16",
+        "bf16"
+      ],
+      "level": "primitive",
+      "inputs": {
+        "a": "M K",
+        "b": "K N"
+      },
+      "outputs": {
+        "y": "M N"
+      },
+      "optional_axes": []
+    },
+    "rmsnorm": {
+      "phase": "normalization",
+      "tier": "core",
+      "axes": [
+        "M",
+        "D"
+      ],
+      "precision": [
+        "fp32",
+        "fp16",
+        "bf16"
+      ],
+      "level": "primitive",
+      "inputs": {
+        "x": "M D",
+        "w": "D"
+      },
+      "outputs": {
+        "y": "M D"
+      },
+      "optional_axes": [
+        "epsilon"
+      ]
+    },
+    "ffn": {
+      "phase": "dense layer subgraph",
+      "tier": "core",
+      "axes": [
+        "T",
+        "D",
+        "I"
+      ],
+      "precision": [
+        "fp16",
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "x": "T D",
+        "wg": "D I",
+        "wu": "D I",
+        "wd": "I D"
+      },
+      "outputs": {
+        "y": "T D"
+      },
+      "optional_axes": []
+    },
+    "gqa_prefill": {
+      "phase": "attention prefill",
+      "tier": "core",
+      "axes": [
+        "Lq",
+        "Lk",
+        "Hq",
+        "Hkv",
+        "D",
+        "mask"
+      ],
+      "precision": [
+        "fp16",
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "q": "Hq Lq D",
+        "k": "Hkv Lk D",
+        "v": "Hkv Lk D"
+      },
+      "outputs": {
+        "o": "Hq Lq D"
+      },
+      "optional_axes": []
+    },
+    "paged_decode": {
+      "phase": "attention decode",
+      "tier": "core",
+      "axes": [
+        "Hq",
+        "Hkv",
+        "D",
+        "P",
+        "lengths",
+        "locality"
+      ],
+      "precision": [
+        "fp16",
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "q": "B Hq D",
+        "k": "pool_pages P Hkv D",
+        "v": "pool_pages P Hkv D",
+        "pages": "B max_pages int32",
+        "lengths": "B int32"
+      },
+      "outputs": {
+        "o": "B Hq D"
+      },
+      "optional_axes": [
+        "pool_pages"
+      ]
+    },
+    "gdn": {
+      "phase": "stateful prefill and decode",
+      "tier": "core",
+      "axes": [
+        "B",
+        "T",
+        "Hk",
+        "Hv",
+        "Dk",
+        "Dv"
+      ],
+      "precision": [
+        "fp32",
+        "bf16_state_fp32"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "q": "B T Hk Dk",
+        "k": "B T Hk Dk",
+        "v": "B T Hv Dv",
+        "alpha": "B T Hv fp32",
+        "beta": "B T Hv fp32",
+        "initial": "B Hv Dv Dk fp32"
+      },
+      "outputs": {
+        "o": "B T Hv Dv",
+        "state": "B Hv Dv Dk"
+      },
+      "optional_axes": []
+    },
+    "moe": {
+      "phase": "routed expert subgraph",
+      "tier": "core",
+      "axes": [
+        "T",
+        "D",
+        "I",
+        "E",
+        "K",
+        "routing"
+      ],
+      "precision": [
+        "fp16",
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "x": "T D",
+        "logits": "T E fp32",
+        "wg": "E D I",
+        "wu": "E D I",
+        "wd": "E I D"
+      },
+      "outputs": {
+        "y": "T D"
+      },
+      "optional_axes": []
+    },
+    "w4a16": {
+      "phase": "weight-only quantized projection",
+      "tier": "core",
+      "axes": [
+        "M",
+        "N",
+        "K",
+        "G"
+      ],
+      "precision": [
+        "fp16_w4"
+      ],
+      "level": "primitive",
+      "inputs": {
+        "a": "M K fp16",
+        "packed": "N ceil(K/2) uint8",
+        "zero": "N ceil(K/G) uint8",
+        "scale": "N ceil(K/G) fp16"
+      },
+      "outputs": {
+        "y": "M N"
+      },
+      "optional_axes": []
+    },
+    "conv2d": {
+      "phase": "vision",
+      "tier": "core",
+      "axes": [
+        "B",
+        "Ci",
+        "Co",
+        "H",
+        "W",
+        "R",
+        "S",
+        "stride",
+        "pad",
+        "groups"
+      ],
+      "precision": [
+        "fp16",
+        "bf16"
+      ],
+      "level": "primitive",
+      "inputs": {
+        "x": "B Ci H W",
+        "w": "Co (Ci/groups) R S"
+      },
+      "outputs": {
+        "y": "B Co OH OW"
+      },
+      "optional_axes": []
+    },
+    "mla_decode": {
+      "phase": "compressed-cache decode",
+      "tier": "frontier",
+      "axes": [
+        "H",
+        "R",
+        "Dr",
+        "P",
+        "lengths",
+        "locality"
+      ],
+      "precision": [
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "qc": "B H R",
+        "qr": "B H Dr",
+        "c": "pool_pages P R",
+        "p": "pool_pages P Dr",
+        "pages": "B max_pages int32",
+        "lengths": "B int32"
+      },
+      "outputs": {
+        "o": "B H R"
+      },
+      "optional_axes": [
+        "pool_pages",
+        "scale"
+      ]
+    },
+    "csa_decode": {
+      "phase": "compressed sparse decode",
+      "tier": "frontier",
+      "axes": [
+        "H",
+        "D",
+        "Hi",
+        "Di",
+        "C",
+        "S",
+        "K",
+        "W",
+        "mode",
+        "locality",
+        "A"
+      ],
+      "precision": [
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "q": "H D",
+        "cache": "C D",
+        "local": "W D",
+        "ids": "candidate_count int32",
+        "qi": "Hi Di when_searched",
+        "ki": "C Di when_searched",
+        "weight": "Hi fp32 when_searched"
+      },
+      "outputs": {
+        "o": "H D",
+        "indices": "K"
+      },
+      "optional_axes": []
+    },
+    "msa_prefill": {
+      "phase": "block sparse prefill",
+      "tier": "frontier",
+      "axes": [
+        "Lq",
+        "Lk",
+        "Hq",
+        "Hkv",
+        "D",
+        "Di",
+        "S",
+        "K"
+      ],
+      "precision": [
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "q": "Hq Lq D",
+        "k": "Hkv Lk D",
+        "v": "Hkv Lk D",
+        "qi": "Lq Hkv Di",
+        "ki": "Lk Di"
+      },
+      "outputs": {
+        "o": "Hq Lq D",
+        "indices": "Lq Hkv K"
+      },
+      "optional_axes": []
+    },
+    "mhc": {
+      "phase": "residual stream mixing",
+      "tier": "frontier",
+      "axes": [
+        "T",
+        "D",
+        "S"
+      ],
+      "precision": [
+        "bf16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "x": "T S D",
+        "u": "T D",
+        "a": "T S fp32",
+        "r": "T S S fp32",
+        "b": "T S fp32"
+      },
+      "outputs": {
+        "z": "T D",
+        "y": "T S D"
+      },
+      "optional_axes": []
+    },
+    "add_rmsnorm": {
+      "phase": "residual normalization",
+      "tier": "core",
+      "axes": [
+        "M",
+        "D"
+      ],
+      "precision": [
+        "bf16",
+        "fp16"
+      ],
+      "level": "subgraph",
+      "inputs": {
+        "x": "M D",
+        "residual": "M D",
+        "w": "D"
+      },
+      "outputs": {
+        "y": "M D"
+      },
+      "optional_axes": [
+        "epsilon"
+      ]
+    },
+    "row_gather": {
+      "phase": "indirect memory access",
+      "tier": "diagnostic",
+      "axes": [
+        "R",
+        "M",
+        "D",
+        "locality"
+      ],
+      "precision": [
+        "bf16",
+        "fp16",
+        "fp32"
+      ],
+      "level": "primitive",
+      "inputs": {
+        "table": "R D",
+        "indices": "M int32"
+      },
+      "outputs": {
+        "y": "M D"
+      },
+      "optional_axes": []
+    }
+  }
+}

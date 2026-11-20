@@ -1,0 +1,254 @@
+"""Recompute per-shape coverage and timing from immutable benchmark receipts."""
+import argparse
+from collections import Counter
+import json
+import math
+from pathlib import Path
+from statistics import median
+import tarfile
+
+from ..catalog import definitions, workloads
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def geometry(shape):
+    return ", ".join(f"{key}={value}" for key, value in shape.items())
+
+
+def inventory(cases):
+    lines = ["# 公开工作负载表", "", "每行固定计算合同、精度、形状及计时边界。"
+             "原始 trace 轴、统一样本和来源记录见[登记清单](workloads.jsonl)。", "",
+             "| 算子 | 分级 | 公开配置 | 预定实板配置 |", "| --- | --- | ---: | ---: |"]
+    groups = definitions()["families"]
+    for family, spec in groups.items():
+        selected = [x for x in cases.values() if x["family"] == family]
+        lines.append(f"| {family} | {spec['level']} / {spec['tier']} | "
+                     f"{len(selected)} | {sum(x['board_panel'] for x in selected)} |")
+    for family in groups:
+        lines.extend(["", f"## {family}", "", "| ID | 形状 | 精度 | 来源 | 后端 | 计时边界 | 实板面板 |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        for case in cases.values():
+            if case["family"] != family:
+                continue
+            origin = case["origin"]
+            source = origin.get("definition", origin.get("collection", origin["kind"]))
+            panel = "是" if case["board_panel"] else "—"
+            lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {case['precision']} | "
+                         f"{source} | {case['model']} | {case['scope']} | {panel} |")
+    return "\n".join(lines) + "\n"
+
+
+def entry_key(row):
+    return row["case"], row["schedule"], row["seed"]
+
+
+def read_index(path, runtime, block=None):
+    rows = read(path)
+    index = {entry_key(row): row for row in rows}
+    if len(index) != len(rows) or any(row["runtime"] != runtime or
+                                      (block is not None and row["block"] != block) for row in rows):
+        raise ValueError(f"duplicate or mislabeled entries in {path}")
+    return index
+
+
+def good(task, directory, identity, runtime):
+    if task is None or task["status"] != "passed" or task.get("returncode") != 0:
+        return None
+    case, schedule, seed = entry_key(task)
+    mode = "cmodel" if runtime == "cmodel" else f"pcie-{task['block']}"
+    result = read(directory / "runs" / case / schedule / f"seed-{seed}" / mode / "receipt.json")
+    if (result["status"], result["runtime"], entry_key(result), result["identity_sha256"]) != (
+            "passed", runtime, entry_key(task), identity):
+        raise ValueError(f"receipt identity mismatch for {task}")
+    if not result["initial"]["passed"]:
+        raise ValueError(f"numerical acceptance failed for {task}")
+    if runtime == "cmodel" and "sample_us" in result:
+        raise ValueError("CModel receipts must be correctness-only")
+    if runtime == "pcie" and (not result["final"]["passed"] or not result["sample_us"] or any(
+            not math.isfinite(t) or t <= 0 for t in result["sample_us"])):
+        raise ValueError(f"invalid timed result for {task}")
+    return result
+
+
+def quantile(values, q):
+    return sorted(values)[max(0, math.ceil(len(values) * q) - 1)]
+
+
+def measure(directory, cases, blocks):
+    identity = read(directory / "provenance.json")["sha256"]
+    if len(set(blocks)) != len(blocks):
+        raise ValueError("select distinct board blocks")
+    cmodel = read_index(directory / "cmodel-index.json", "cmodel")
+    board = {}
+    for block in blocks:
+        index = read_index(directory / f"pcie-index-{block}.json", "pcie", block)
+        plan = directory / f"pcie-plan-{block}.json"
+        if plan.is_file() and list(index) != [tuple(t) for t in read(plan)["tasks"]][:len(index)]:
+            raise ValueError(f"board index differs from its registered order in block {block}")
+        board[block] = index
+    seeds = definitions()["seeds"]
+    rows = []
+    paired = []
+    for case in cases.values():
+        base_rows = {}
+        for strategy in case.get("schedules", ["default"]):
+            keys = [(case["id"], strategy, seed) for seed in seeds]
+            functional = [good(cmodel.get(key), directory, identity, "cmodel") for key in keys]
+            series = {}
+            observation = {"case": case["id"], "family": case["family"], "schedule": strategy,
+                           "shape": case["shape"], "precision": case["precision"], "scope": case["scope"],
+                           "model": case["model"], "board_panel": case["board_panel"],
+                           "cmodel_statuses": [cmodel.get(key, {}).get("status", "untested") for key in keys],
+                           "pcie_statuses": {}}
+            for block, items in board.items():
+                observation["pcie_statuses"][str(block)] = [
+                    items.get(key, {}).get("status", "untested") for key in keys]
+                timed = [good(items.get(key), directory, identity, "pcie") for key in keys]
+                if not all(timed):
+                    continue
+                for gate, receipt in zip(functional, timed, strict=True):
+                    if gate is None or any(gate[field] != receipt[field]
+                                           for field in ("input_sha256", "reference_sha256")):
+                        raise ValueError(f"board run lost the matching CModel gate for {keys}")
+                    if receipt["scope"] != case["scope"] or receipt["model"] != case["model"]:
+                        raise ValueError("the runtime boundary differs from the workload registration")
+                    if receipt.get("artifact"):
+                        if gate["artifact"]["validated_sources"] != receipt["artifact"]["validated_sources"]:
+                            raise ValueError("native source identity changed")
+                    elif gate["sources"] != receipt["sources"]:
+                        raise ValueError("staged source identity changed")
+                if len({len(item["sample_us"]) for item in timed}) != 1:
+                    raise ValueError("seed sample counts differ in the same measurement block")
+                if len({item["warmups"] for item in timed if "warmups" in item}) > 1:
+                    raise ValueError("seed warmup counts differ in the same measurement block")
+                series[block] = [item["sample_us"] for item in timed]
+            if series:
+                mids = {block: [median(sample) for sample in inputs] for block, inputs in series.items()}
+                observations = [time for per_seed in series.values() for sample in per_seed for time in sample]
+                timing = median(median(m) for m in mids.values())
+                observation.update(
+                    blocks=len(mids), sample_count=len(observations), median_us=timing,
+                    p10_us=quantile(observations, 0.10), p90_us=quantile(observations, 0.90),
+                    block_medians_us={b: median(values) for b, values in mids.items()})
+                if case["family"] == "gemm":
+                    s = case["shape"]
+                    observation["useful_tflop_s"] = 2 * s["M"] * s["N"] * s["K"] / timing / 1e6
+                if case["family"] == "row_gather":
+                    s = case["shape"]
+                    itemsize = 4 if case["precision"] == "fp32" else 2
+                    observation["selected_output_gb_s"] = s["M"] * s["D"] * itemsize / timing / 1000
+                base_rows[strategy] = mids
+            rows.append(observation)
+        if "default" in base_rows and "wide_k" in base_rows:
+            c, w = base_rows["default"], base_rows["wide_k"]
+            ratios = {b: [t0 / t1 for t0, t1 in zip(c[b], w[b], strict=True)] for b in c.keys() & w.keys()}
+            if ratios:
+                centers = [median(values) for values in ratios.values()]
+                paired.append({"case": case["id"], "blocks": len(ratios), "seed_speedups": ratios,
+                               "matched_median_us": {"default": median(median(c[b]) for b in ratios),
+                                                     "wide_k": median(median(w[b]) for b in ratios)},
+                               "speedup": median(centers), "observed_range": [min(centers), max(centers)]})
+    primary = [row for row in rows if row["schedule"] == "default"]
+    measured = [row for row in primary if "median_us" in row]
+    attempts = [row for index in board.values() for row in index.values()]
+    health = [row[key] for row in attempts if row["status"] == "passed"
+              for key in ("health_before", "health_after") if key in row]
+    coverage = {
+        "registered": len(cases),
+        "cmodel_cases_passed": sum(all(s == "passed" for s in row["cmodel_statuses"]) for row in primary),
+        "board_panel": sum(case["board_panel"] for case in cases.values()),
+        "board_cases_measured": len(measured),
+        "board_families_measured": len({row["family"] for row in measured}),
+        "board_scopes": dict(Counter(row["scope"] for row in measured)),
+        "valid_board_timing_samples": sum(row.get("sample_count", 0) for row in rows),
+        "invalidated_infrastructure_events": sum(row["status"] == "infrastructure_error" for row in attempts),
+        "monitored_clocks_mhz": sorted({int(row["tpu_clk"].removesuffix("M")) for row in health}),
+        "monitored_temperatures_c": sorted({int(row["chip_temp"].removesuffix("C")) for row in health}),
+    }
+    return {"identity_sha256": identity, "pcie_blocks": blocks, "coverage": coverage,
+            "rows": rows, "paired_gemm": paired}
+
+
+def render(result):
+    rows = result["rows"]
+    primary = [r for r in rows if r["schedule"] == "default"]
+    lines = ["# 工作负载执行覆盖和时延", "",
+             "| 算子 | 登记 | CModel 双输入通过 | 实板计划 | 实板双输入计时 |",
+             "| --- | ---: | ---: | ---: | ---: |"]
+    for family in definitions()["families"]:
+        group = [r for r in primary if r["family"] == family]
+        valid = sum(all(x == "passed" for x in r["cmodel_statuses"]) for r in group)
+        lines.append(f"| {family} | {len(group)} | {valid} | {sum(r['board_panel'] for r in group)} | "
+                     f"{sum('median_us' in r for r in group)} |")
+    lines.extend(["", "| 注册配置 | 调度 | 边界 | CModel | 实板状态 | 实板块/次数 | P50 (µs) | P10–P90 (µs) |",
+                  "| --- | --- | --- | --- | --- | ---: | ---: | ---: |"])
+    for row in rows:
+        counts = Counter(row["cmodel_statuses"])
+        status = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+        if "median_us" in row:
+            sample = f"{row['blocks']} / {row['sample_count']}"
+            timings = f"{row['median_us']:.3f} | {row['p10_us']:.3f}–{row['p90_us']:.3f}"
+        else:
+            sample, timings = "—", "— | —"
+        attempted = {s for values in row["pcie_statuses"].values() for s in values if s != "untested"}
+        board = ", ".join(sorted(attempted)) or "untested"
+        lines.append(f"| `{row['case']}` | {row['schedule']} | {row['scope']} | {status} | {board} | {sample} | {timings} |")
+    if result["paired_gemm"]:
+        lines.extend(["", "## 同输入 GEMM 调度对照", "",
+                      "| 配置 | 成对块 | K128 (µs) | K256 (µs) | K128/K256 | 块中位数观测范围 |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: |"])
+        for row in result["paired_gemm"]:
+            low, high = row["observed_range"]
+            times = row["matched_median_us"]
+            lines.append(f"| `{row['case']}` | {row['blocks']} | {times['default']:.3f} | "
+                         f"{times['wide_k']:.3f} | {row['speedup']:.3f}× | {low:.3f}–{high:.3f}× |")
+    return "\n".join(lines) + "\n"
+
+
+def archive(directory, output, blocks):
+    """Keep raw numerical/timing receipts and the plans needed to recompute the tables."""
+    with tarfile.open(output, "x:gz") as tar:
+        for name in ("provenance.json", "cmodel-index.json", *(f"pcie-index-{block}.json" for block in blocks)):
+            tar.add(directory / name, arcname=name)
+        for block in blocks:
+            path = directory / f"pcie-plan-{block}.json"
+            if path.is_file():
+                tar.add(path, arcname=path.name)
+        modes = {"cmodel", *(f"pcie-{block}" for block in blocks)}
+        for path in sorted((directory / "runs").rglob("receipt.json")):
+            if path.parent.name not in modes:
+                continue
+            tar.add(path, arcname=path.relative_to(directory))
+            ok = read(path)["status"] == "passed"
+            names = ("kernel.c", "kernel.cpp", "kernel.h", "build.json") if ok else ("stderr.log", "stdout.log")
+            for name in names:
+                artifact = path.with_name(name)
+                if artifact.is_file():
+                    tar.add(artifact, arcname=artifact.relative_to(directory))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path)
+    parser.add_argument("--blocks", nargs="+", type=int, default=[0])
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--catalog", action="store_true")
+    parser.add_argument("--archive", type=Path)
+    args = parser.parse_args()
+    cases = workloads()
+    if args.catalog:
+        print(inventory(cases), end="")
+        return
+    if args.directory is None:
+        parser.error("provide a run directory")
+    result = measure(args.directory, cases, args.blocks)
+    if args.archive:
+        archive(args.directory, args.archive, args.blocks)
+    print(json.dumps(result, indent=2, allow_nan=False) if args.json else render(result), end="\n")
+
+
+if __name__ == "__main__":
+    main()

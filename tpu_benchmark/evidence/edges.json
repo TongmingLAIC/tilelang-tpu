@@ -1,0 +1,40 @@
+{
+  "cmodel_functional_only": true,
+  "checks": [
+    {
+      "model": "tpukernel",
+      "passed": [
+        "gdn_state_reentry",
+        "paged_tail_and_invalid_page",
+        "csa_unsorted_candidate_ties",
+        "msa_future_block"
+      ],
+      "sources": {
+        "('gdn', (4, 4, 16, 7))": "41e9e666702ce341795dabcd979d9084bc9a78b46128fb3c303159a7395bd6d3",
+        "('gdn', (4, 2, 16, 7))": "989954666d45b9a7d30d070baa36eddbfc2659e1ea0ece9b324af2be9ebf9290",
+        "('gather', (16, 12, 32, 'float16'))": "d031d9926a6f609d16e66b035a31a420ccac805ad760bbf7efe5952b9bb22955",
+        "('matmul', (2, 32, 32, 32, 32, 32, 32, 'float16', 'float32'))": "57b4fa9e4bb218c4db16e3a341abdb78e71adf662d590cffaabc67362e7cbd48",
+        "('softmax', (4, 32, 32))": "1a9ef3c79c7a76e5afdf9012dcffbbbaa55a4aacc6acd7d448dd155bc7d042e6",
+        "('matmul', (2, 32, 32, 32, 32, 32, 32, 'float32', 'float32'))": "e1a6325ee0dab98cef7e3267638f298836f56b85c1ff157bfa069339b4eb8e2f",
+        "('matmul', (1, 32, 32, 32, 32, 32, 32, 'bfloat16', 'float32'))": "57aaaa2c04f29126a0142b600c34c54989d356ab81f18471953d1e24085da08b",
+        "('matmul', (1, 32, 32, 32, 32, 32, 32, 'float32', 'float32'))": "2d29c223fd40c5db54ad1da23597d8708d2f89150c569767bc47b40f0da5bd08",
+        "('matmul', (4, 32, 32, 32, 32, 32, 32, 'bfloat16', 'float32'))": "a56e1b662074e2fe8b5562180a3257abaa1c2c07dcc0ba058b38bd5625d5b61c",
+        "('softmax', (8, 32, 32))": "036acdc111efc9adb190656f7e90e80888bad37d7fd4f269d233df99d6c66935",
+        "('matmul', (4, 32, 32, 32, 32, 32, 32, 'float32', 'float32'))": "3c1e1aad0567eaf4df4e2c12324280bec3cbb82874270ae894bf4b8bd5d58aae"
+      },
+      "stdout_sha256": "f21cd393218b449ae4ec4130c543a01e0db907f4d9662bc28f2ca800101476b6"
+    },
+    {
+      "model": "rv",
+      "passed": [
+        "odd_packed_k_tail",
+        "gather_repeated_and_invalid_rows"
+      ],
+      "sources": {
+        "('w4a16', (32, 32, 64, 32, 32, 32))": "86f456f812bcdbe9fcea79f7c2741fd5128a786f7ded0076579ba0062a0a895a",
+        "('gather', (4, 4, 4, 'bfloat16'))": "4d9dce7f86a879413502d60a854bf041bb570d8a4241982fdcc2ae27341dfc91"
+      },
+      "stdout_sha256": "134bb5ffeeb0d52054b652ac14d45087d485e9cab0383245bed16d7d31ce3485"
+    }
+  ]
+}

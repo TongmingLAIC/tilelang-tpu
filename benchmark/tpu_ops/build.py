@@ -74,12 +74,13 @@ def build_ppl(case, config, directory, sdk, model):
     return "bench", "bench_entry", 1
 
 
-def build_tilelang(case, config, directory, sdk, model, runtime, variant):
+def build_tilelang(case, config, directory, sdk, model, runtime, variant, *, program=None):
     import tilelang
     import tvm
     from tilelang.jit.adapter.wrapper import TLTPUSourceWrapper
-    from .tilelang_variants import build_program
-    program = build_program(case, config, model, variant)
+    if program is None:
+        from .tilelang_variants import build_program
+        program = build_program(case, config, model, variant)
     target = tvm.target.Target(f"tpu -mcpu=bm1690e -tpu-programming-model={model}")
     artifact = tilelang.lower(
         program,
@@ -98,7 +99,7 @@ def build_tilelang(case, config, directory, sdk, model, runtime, variant):
     return "main_kernel", "main_kernel", cores
 
 
-def build_runner(case, config, directory, sdk, model, runtime, implementation):
+def build_runner(case, config, directory, sdk, model, runtime, implementation, *, program=None):
     from tilelang.jit.adapter.ppl_layout import resolve_ppl_layout
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -123,7 +124,7 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation):
         name, entry, cores = build_ppl(case, config, directory, sdk, model)
     else:
         name, entry, cores = build_tilelang(case, config, directory, sdk, model, runtime,
-                                            implementation)
+                                            implementation, program=program)
     # A compiler assertion stub is never submitted to the board.
     source = (directory / "kernel.c").read_text()
     command_epoch = None
