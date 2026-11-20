@@ -63,6 +63,8 @@ def good(task, directory, identity, runtime):
     if (result["status"], result["runtime"], entry_key(result), result["identity_sha256"]) != (
             "passed", runtime, entry_key(task), identity):
         raise ValueError(f"receipt identity mismatch for {task}")
+    if result["block"] != task["block"]:
+        raise ValueError(f"worker receipt has a different block for {task}")
     if not result["initial"]["passed"]:
         raise ValueError(f"numerical acceptance failed for {task}")
     if runtime == "cmodel" and "sample_us" in result:
@@ -70,6 +72,11 @@ def good(task, directory, identity, runtime):
     if runtime == "pcie" and (not result["final"]["passed"] or not result["sample_us"] or any(
             not math.isfinite(t) or t <= 0 for t in result["sample_us"])):
         raise ValueError(f"invalid timed result for {task}")
+    if runtime == "pcie" and any(
+            (task.get(phase, {}).get("status"), task.get(phase, {}).get("mem_usage"),
+             task.get(phase, {}).get("tpu_util")) != ("Active", "0MB", "0%")
+            for phase in ("health_before", "health_after")):
+        raise ValueError(f"missing idle device checks for {task}")
     return result
 
 
@@ -83,12 +90,14 @@ def measure(directory, cases, blocks):
         raise ValueError("select distinct board blocks")
     cmodel = read_index(directory / "cmodel-index.json", "cmodel")
     board = {}
+    sampling = {}
     for block in blocks:
         index = read_index(directory / f"pcie-index-{block}.json", "pcie", block)
-        plan = directory / f"pcie-plan-{block}.json"
-        if plan.is_file() and list(index) != [tuple(t) for t in read(plan)["tasks"]][:len(index)]:
+        plan = read(directory / f"pcie-plan-{block}.json")
+        if list(index) != [tuple(t) for t in plan["tasks"]][:len(index)]:
             raise ValueError(f"board index differs from its registered order in block {block}")
         board[block] = index
+        sampling[block] = plan["sampling"]
     seeds = definitions()["seeds"]
     rows = []
     paired = []
@@ -103,6 +112,10 @@ def measure(directory, cases, blocks):
                            "model": case["model"], "board_panel": case["board_panel"],
                            "cmodel_statuses": [cmodel.get(key, {}).get("status", "untested") for key in keys],
                            "pcie_statuses": {}}
+            nrmse = [output["nrmse"] for receipt in functional if receipt
+                     for output in receipt["initial"]["outputs"].values() if output.get("nrmse") is not None]
+            if nrmse:
+                observation["cmodel_max_nrmse"] = max(nrmse)
             for block, items in board.items():
                 observation["pcie_statuses"][str(block)] = [
                     items.get(key, {}).get("status", "untested") for key in keys]
@@ -115,15 +128,15 @@ def measure(directory, cases, blocks):
                         raise ValueError(f"board run lost the matching CModel gate for {keys}")
                     if receipt["scope"] != case["scope"] or receipt["model"] != case["model"]:
                         raise ValueError("the runtime boundary differs from the workload registration")
+                    scope = case["scope"]
+                    if (len(receipt["sample_us"]), receipt["warmups"]) != (
+                            sampling[block][f"{scope}_repeats"], sampling[block][f"{scope}_warmups"]):
+                        raise ValueError(f"sample counts differ from the registered plan in block {block}")
                     if receipt.get("artifact"):
                         if gate["artifact"]["validated_sources"] != receipt["artifact"]["validated_sources"]:
                             raise ValueError("native source identity changed")
                     elif gate["sources"] != receipt["sources"]:
                         raise ValueError("staged source identity changed")
-                if len({len(item["sample_us"]) for item in timed}) != 1:
-                    raise ValueError("seed sample counts differ in the same measurement block")
-                if len({item["warmups"] for item in timed if "warmups" in item}) > 1:
-                    raise ValueError("seed warmup counts differ in the same measurement block")
                 series[block] = [item["sample_us"] for item in timed]
             if series:
                 mids = {block: [median(sample) for sample in inputs] for block, inputs in series.items()}
@@ -153,6 +166,7 @@ def measure(directory, cases, blocks):
                                "speedup": median(centers), "observed_range": [min(centers), max(centers)]})
     primary = [row for row in rows if row["schedule"] == "default"]
     measured = [row for row in primary if "median_us" in row]
+    measured_panel = [row for row in measured if row["board_panel"]]
     attempts = [row for index in board.values() for row in index.values()]
     health = [row[key] for row in attempts if row["status"] == "passed"
               for key in ("health_before", "health_after") if key in row]
@@ -160,9 +174,10 @@ def measure(directory, cases, blocks):
         "registered": len(cases),
         "cmodel_cases_passed": sum(all(s == "passed" for s in row["cmodel_statuses"]) for row in primary),
         "board_panel": sum(case["board_panel"] for case in cases.values()),
-        "board_cases_measured": len(measured),
-        "board_families_measured": len({row["family"] for row in measured}),
-        "board_scopes": dict(Counter(row["scope"] for row in measured)),
+        "board_cases_measured": len(measured_panel),
+        "board_families_measured": len({row["family"] for row in measured_panel}),
+        "board_scopes": dict(Counter(row["scope"] for row in measured_panel)),
+        "additional_board_cases_measured": len(measured) - len(measured_panel),
         "valid_board_timing_samples": sum(row.get("sample_count", 0) for row in rows),
         "invalidated_infrastructure_events": sum(row["status"] == "infrastructure_error" for row in attempts),
         "monitored_clocks_mhz": sorted({int(row["tpu_clk"].removesuffix("M")) for row in health}),
@@ -182,20 +197,31 @@ def render(result):
         group = [r for r in primary if r["family"] == family]
         valid = sum(all(x == "passed" for x in r["cmodel_statuses"]) for r in group)
         lines.append(f"| {family} | {len(group)} | {valid} | {sum(r['board_panel'] for r in group)} | "
-                     f"{sum('median_us' in r for r in group)} |")
-    lines.extend(["", "| 注册配置 | 调度 | 边界 | CModel | 实板状态 | 实板块/次数 | P50 (µs) | P10–P90 (µs) |",
-                  "| --- | --- | --- | --- | --- | ---: | ---: | ---: |"])
+                     f"{sum(r['board_panel'] and 'median_us' in r for r in group)} |")
+    lines.extend(["", "GEMM 的工作率按逻辑 FLOP 计算，gather 的工作率按选中输出的字节计算，两者均使用本行计时边界。", "",
+                  "| 登记配置 | 调度 | 边界 | CModel | 最大 NRMSE | 实板状态 | 实板块/次数 | P50 (µs) | P10–P90 (µs) | 逻辑工作率 |",
+                  "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |"])
     for row in rows:
         counts = Counter(row["cmodel_statuses"])
         status = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+        nrmse = f"{row['cmodel_max_nrmse']:.2e}" if "cmodel_max_nrmse" in row else "—"
         if "median_us" in row:
             sample = f"{row['blocks']} / {row['sample_count']}"
             timings = f"{row['median_us']:.3f} | {row['p10_us']:.3f}–{row['p90_us']:.3f}"
         else:
             sample, timings = "—", "— | —"
         attempted = {s for values in row["pcie_statuses"].values() for s in values if s != "untested"}
-        board = ", ".join(sorted(attempted)) or "untested"
-        lines.append(f"| `{row['case']}` | {row['schedule']} | {row['scope']} | {status} | {board} | {sample} | {timings} |")
+        if "passed" in attempted and "median_us" not in row:
+            attempted.remove("passed")
+            attempted.add("仅单输入通过")
+        board = ", ".join(sorted(attempted)) or ("待测" if row["board_panel"] else "计划外")
+        rate = "—"
+        if "useful_tflop_s" in row:
+            rate = f"{row['useful_tflop_s']:.3g} TFLOP/s"
+        if "selected_output_gb_s" in row:
+            rate = f"{row['selected_output_gb_s']:.3g} GB/s"
+        lines.append(f"| `{row['case']}` | {row['schedule']} | {row['scope']} | {status} | {nrmse} | "
+                     f"{board} | {sample} | {timings} | {rate} |")
     if result["paired_gemm"]:
         lines.extend(["", "## 同输入 GEMM 调度对照", "",
                       "| 配置 | 成对块 | K128 (µs) | K256 (µs) | K128/K256 | 块中位数观测范围 |",
@@ -211,21 +237,24 @@ def render(result):
 def archive(directory, output, blocks):
     """Keep raw numerical/timing receipts and the plans needed to recompute the tables."""
     with tarfile.open(output, "x:gz") as tar:
-        for name in ("provenance.json", "cmodel-index.json", *(f"pcie-index-{block}.json" for block in blocks)):
+        tar.add(directory / "provenance.json", arcname="provenance.json")
+        attempts = {}
+        for name in ("cmodel-index.json", *(f"pcie-index-{block}.json" for block in blocks)):
             tar.add(directory / name, arcname=name)
+            for task in read(directory / name):
+                mode = "cmodel" if task["runtime"] == "cmodel" else f"pcie-{task['block']}"
+                path = directory / "runs" / task["case"] / task["schedule"] / f"seed-{task['seed']}" / mode
+                attempts[path] = task["status"]
         for block in blocks:
             path = directory / f"pcie-plan-{block}.json"
-            if path.is_file():
-                tar.add(path, arcname=path.name)
+            tar.add(path, arcname=path.name)
         modes = {"cmodel", *(f"pcie-{block}" for block in blocks)}
-        for path in sorted((directory / "runs").rglob("receipt.json")):
-            if path.parent.name not in modes:
-                continue
-            tar.add(path, arcname=path.relative_to(directory))
-            ok = read(path)["status"] == "passed"
-            names = ("kernel.c", "kernel.cpp", "kernel.h", "build.json") if ok else ("stderr.log", "stdout.log")
-            for name in names:
-                artifact = path.with_name(name)
+        receipts = {p.parent for p in (directory / "runs").rglob("receipt.json") if p.parent.name in modes}
+        for path in sorted(attempts.keys() | receipts):
+            artifacts = ("kernel.c", "kernel.cpp", "kernel.h", "build.json") if attempts.get(path) == "passed" else (
+                "stderr.log", "stdout.log")
+            for name in ("receipt.json", *artifacts):
+                artifact = path / name
                 if artifact.is_file():
                     tar.add(artifact, arcname=artifact.relative_to(directory))
 
@@ -247,7 +276,10 @@ def main():
     result = measure(args.directory, cases, args.blocks)
     if args.archive:
         archive(args.directory, args.archive, args.blocks)
-    print(json.dumps(result, indent=2, allow_nan=False) if args.json else render(result), end="\n")
+    if args.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        print(render(result), end="")
 
 
 if __name__ == "__main__":

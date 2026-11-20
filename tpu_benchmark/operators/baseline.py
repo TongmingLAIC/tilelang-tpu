@@ -57,8 +57,6 @@ class Engine:
         self.schedule = schedule
 
     def launch(self, method, arguments, inputs, outputs):
-        if self.runtime == "cmodel" and self.dispatches >= 384:
-            raise RuntimeError("CModel module registration budget exhausted")
         key = (method, arguments)
         if self.dispatch is not None:
             if self.dispatches:

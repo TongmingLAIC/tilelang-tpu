@@ -31,4 +31,4 @@ python3 -m tpu_benchmark.reporting "$out"
 
 `--case` 和 `--family` 可多次指定，`--block` 记录独立的实板进程重复。每个种子的 CModel 进程只做正确性验收。实板回执保留原始时延、匹配的数值摘要和设备状态。编译物和逐次日志写入运行目录。
 
-管理查询失败或共享板卡占用会中止当前块。恢复后可为同一配置指定新块号，旧回执可继续用于定位中断。结果页只汇总同一块内两份输入都验收通过的计时。原始回执可解压到新目录，再用 `python3 -m tpu_benchmark.reporting <目录> --blocks <块号...> --json` 从归档复算。结果 JSON 的 `pcie_blocks` 记录本次报告使用的块号。
+管理查询失败或共享板卡占用会中止当前块。`--resume` 保留控制进程已登记的状态，继续执行尚未启动的条目。只有工作进程回执的中断条目标为 `interrupted_unindexed`。实板复测此类条目或失败项时使用新块号，CModel 复测使用新的运行目录。结果页只汇总同一块内两份输入都验收通过的计时。原始回执可解压到新目录，再用 `python3 -m tpu_benchmark.reporting <目录> --blocks <块号...> --json` 从归档复算。结果 JSON 的 `pcie_blocks` 记录本次报告使用的块号。

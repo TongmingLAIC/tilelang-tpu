@@ -216,9 +216,9 @@ def run_task(args, task):
     case = workloads()[name]
     row = {"case": name, "schedule": strategy, "seed": seed, "block": args.block, "runtime": args.runtime,
            "started_utc": datetime.now(timezone.utc).isoformat(), "status": "not_measured"}
-    if (output / "receipt.json").exists() and args.resume:
-        receipt = read(output / "receipt.json")
-        row.update(status=receipt["status"], reused=True)
+    if output.exists():
+        # A worker can write a receipt before its exit and the post-run board check.
+        row["status"] = "interrupted_unindexed"
         return row
     if args.runtime == "pcie":
         gates = [output.parent.parent / f"seed-{sample}/cmodel/receipt.json" for sample in definitions()["seeds"]]
@@ -268,6 +268,15 @@ def run_task(args, task):
 
 def run_panel(args, cases):
     args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out / ".run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"another benchmark process owns {args.out}") from error
+        return execute_panel(args, cases)
+
+
+def execute_panel(args, cases):
     path = args.out / "provenance.json"
     ident = identity()
     fingerprint = {"identity": ident, "sha256": sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()}
@@ -294,10 +303,9 @@ def run_panel(args, cases):
     if index.exists() and not args.resume:
         raise FileExistsError(f"preserve {index} by using --resume or a new directory")
     by_key = {(row["case"], row["schedule"], row["seed"]): row for row in existing}
+    pending = [task for task in plan if task not in by_key]
 
     def record(task, row):
-        if row.get("reused") and task in by_key:
-            return
         by_key[task] = row
         put(index, list(by_key.values()))
         print(f"{args.runtime} {row['case']} {row['schedule']} {row['seed']} {row['status']}", flush=True)
@@ -320,14 +328,14 @@ def run_panel(args, cases):
                     raise ValueError("retain the original plan or choose a new block ID")
             else:
                 put(plan_path, registered)
-            for task in plan:
+            for task in pending:
                 row = run_task(args, task)
                 record(task, row)
                 if row["status"] == "infrastructure_error":
                     return 1
     else:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for task, row in zip(plan, pool.map(lambda task: run_task(args, task), plan), strict=True):
+            for task, row in zip(pending, pool.map(lambda task: run_task(args, task), pending), strict=True):
                 record(task, row)
     return int(any(by_key[task]["status"] != "passed" for task in plan))
 
