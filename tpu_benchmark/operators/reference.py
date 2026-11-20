@@ -209,7 +209,7 @@ def reference(family, s, x):
                 groups.setdefault(expert, []).append((token, slot))
         values = torch.empty((s["T"], s["K"], s["D"]), dtype=torch.float64)
         for expert, assignments in groups.items():
-            tokens, slots = zip(*assignments)
+            tokens, slots = zip(*assignments, strict=True)
             values[tokens, slots] = _ffn(x["x"][list(tokens)],
                                         *(x[name][expert] for name in ("wg", "wu", "wd"))).double()
         weights = x["logits"].double().gather(1, torch.tensor(routed)).softmax(-1)

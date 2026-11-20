@@ -1,7 +1,6 @@
 """Adapter from a single TileLang PrimFunc to the shared resident PCIe runner."""
 import json
 import os
-from pathlib import Path
 import re
 
 from benchmark.tpu_ops.build import build_runner, command, digest

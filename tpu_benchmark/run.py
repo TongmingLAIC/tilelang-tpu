@@ -289,7 +289,7 @@ def run_panel(args, cases):
                 if (slot + args.block) % 2:
                     schedules = schedules[::-1]
                 plan.extend((case["id"], schedule, seed) for schedule in schedules)
-    index = args.out / (f"cmodel-index.json" if args.runtime == "cmodel" else f"pcie-index-{args.block}.json")
+    index = args.out / ("cmodel-index.json" if args.runtime == "cmodel" else f"pcie-index-{args.block}.json")
     existing = read(index) if index.is_file() and args.resume else []
     if index.exists() and not args.resume:
         raise FileExistsError(f"preserve {index} by using --resume or a new directory")

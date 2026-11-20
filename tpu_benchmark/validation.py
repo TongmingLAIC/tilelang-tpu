@@ -12,10 +12,11 @@ from .catalog import WORKLOADS, definitions, workloads
 TOLERANCES = {
     "fp16": (0.002, 0.02),
     "bf16": (0.008, 0.03),
+    "fp32": (2e-5, 2e-4),
     "fp32_rmsnorm": (2e-5, 2e-4),
     "fp32_gdn": (1e-4, 1e-3),
 }
-DTYPES = {"fp16": np.dtype("<f2"), "bf16": np.dtype("<u2"),
+DTYPES = {"fp16": np.dtype("<f2"), "bf16": np.dtype("<u2"), "fp32": np.dtype("<f4"),
           "fp32_rmsnorm": np.dtype("<f4"), "fp32_gdn": np.dtype("<f4"),
           "int32": np.dtype("<i4")}
 NRMSE_LIMIT = 0.02
@@ -27,8 +28,9 @@ def output_contract(family, case):
         for dim, kernel, out in (("H", "R", "OH"), ("W", "S", "OW")):
             shape[out] = (shape[dim] + 2 * shape["pad"] - shape[kernel]) // shape["stride"] + 1
     precision = case["precision"]
-    precision = {"bf16_state_fp32": "bf16", "fp16_w4": "fp16",
-                 "fp32": f"fp32_{family}"}.get(precision, precision)
+    precision = {"bf16_state_fp32": "bf16", "fp16_w4": "fp16"}.get(precision, precision)
+    if precision == "fp32" and family in {"rmsnorm", "gdn"}:
+        precision = f"fp32_{family}"
     types = {"indices": "int32", "state": "fp32_gdn"}
     return {
         name: (tuple(shape[axis] for axis in axes.split()), types.get(name, precision))
@@ -52,6 +54,9 @@ def compare(want, got, shape, dtype, *, exact=False):
         reasons.append("dtype")
     if reasons:
         return dict(passed=False, reasons=reasons)
+    if exact and want.dtype.kind == "f":
+        bits = np.dtype(f"<u{want.dtype.itemsize}")
+        want, got = want.view(bits), got.view(bits)
     if dtype == "int32" or exact:
         mismatches = int(np.count_nonzero(want != got))
         return dict(passed=not mismatches, reasons=["exact_values"] if mismatches else [],
@@ -95,9 +100,11 @@ def audit(candidate_path, reference_path, manifest_path, case_id):
     got_data = candidate_path.read_bytes()
     if not all(zipfile.is_zipfile(BytesIO(raw)) for raw in (ref_data, got_data)):
         raise ValueError("reference and candidate must be NPZ archives")
-    with np.load(BytesIO(ref_data), allow_pickle=False) as reference:
-        with np.load(BytesIO(got_data), allow_pickle=False) as candidate:
-            result = verify(contract, reference, candidate, exact=case["family"] == "row_gather")
+    with (
+        np.load(BytesIO(ref_data), allow_pickle=False) as reference,
+        np.load(BytesIO(got_data), allow_pickle=False) as candidate,
+    ):
+        result = verify(contract, reference, candidate, exact=case["family"] == "row_gather")
     return dict(case=case_id, schema_version=1, nrmse_limit=NRMSE_LIMIT,
                 manifest_sha256=sha256(manifest_bytes).hexdigest(),
                 reference_sha256=sha256(ref_data).hexdigest(),
