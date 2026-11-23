@@ -1,20 +1,10 @@
 # BM1690E 算子评测设计
 
-本评测在 BM1690E 上记录 TileLang 算子的正确性和实板时延。公开形状给出推理中的矩阵宽度、请求长度和状态大小。控制组改动一个与执行直接相关的变量，例如 GEMM 的规约分块或 gather 的索引局部性。驻留程序使用单核。涉及多个设备阶段的实现按完整调用计量。
+本评测在 BM1690E 上记录 TileLang 算子的正确性和实板时延。公开形状取自推理中的矩阵宽度、请求长度和状态大小。控制组每次改动一个与执行直接相关的变量，例如 GEMM 的规约分块或 gather 的索引局部性。驻留程序只用一个核，跨多个设备阶段的实现按完整调用计量。设备时间窗、跨引擎时基和外存事务不在采集范围内，仍需独立标定。
 
-先导研究 `bm1690e_agent_cooptimization_20261116` 用 GEMM、RMSNorm、GQA 和 GDN 的八个形状检验调度搜索策略，并核对了部分引擎命令与周期。本库扩展了工作负载范围，统一输入验收、实板计时和失败记录。设备时间窗、跨引擎时基和外存事务仍需独立标定。
+## 借鉴的公开评测形式
 
-## 采用的公开评测形式
-
-| 研究或工具 | 原评测的组织方式 | 本库中的对应项 |
-| --- | --- | --- |
-| FlashInfer-Bench | 分别登记接口定义、负载、实现和验收，按推理 trace 选择形状。 | 接口和形状独立登记。按数据集版本及 UUID 追溯轴与页长，重新生成样本并验收。 |
-| DeepBench | 固定问题尺寸、布局、转置、卷积步长与填充，按实例和后端报告时间。 | 用固定权重扫 GEMM 的 `M`。卷积沿用五组服务推理形状，另测分组和尾部。 |
-| KernelBench | 将单算子和子图分级，随机输入通过参考检查后再计时。 | 两份独立输入核对全部输出。登记失败项，成对比较只使用双方通过的用例。 |
-| TritonBench | 多种实现接收同一组形状，逐配置报告时延和吞吐。 | GEMM 对照保持布局、精度、输入和逻辑工作量一致。结合时延报告逻辑工作率。 |
-| MLPerf Inference | LoadGen 在规定场景下驱动请求，同时考核服务性能与模型质量。 | 本库以单次算子调用为计时单位。服务级评测另需请求和批调度记录及模型质量门槛。 |
-
-借用的接口和形状保留来源版本。[FlashInfer-Bench 论文](https://arxiv.org/abs/2601.00227) · [FlashInfer 定义规范](https://github.com/flashinfer-ai/flashinfer-bench/blob/15618a67e8d7b7f49ca61b5ba3b9f26a876d0bee/docs/flashinfer-trace/definition.mdx) · [DeepBench 卷积表](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/conv_problems.h) · [KernelBench（ICML 2025）](https://proceedings.mlr.press/v267/ouyang25a.html) · [TritonBench GEMM](https://github.com/meta-pytorch/tritonbench/blob/1bf697fc6096acac88150e467665a03f937a813f/tritonbench/operators/gemm/operator.py) · [MLPerf Inference 规则](https://docs.mlcommons.org/inference/submission/)
+接口、负载、实现和验收分开登记，形状按推理 trace 选取，这一组织方式来自 [FlashInfer-Bench](https://arxiv.org/abs/2601.00227)。本库按其 [trace 定义规范](https://github.com/flashinfer-ai/flashinfer-bench/blob/15618a67e8d7b7f49ca61b5ba3b9f26a876d0bee/docs/flashinfer-trace/definition.mdx) 的轴与页长追溯数据集版本和 UUID，重新生成样本并验收。卷积形状直接取自 [DeepBench 的卷积表](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/conv_problems.h)。GEMM 对照沿用 [TritonBench](https://github.com/meta-pytorch/tritonbench/blob/1bf697fc6096acac88150e467665a03f937a813f/tritonbench/operators/gemm/operator.py) 的同形状多实现形式，保持布局、精度、输入和逻辑工作量一致。随机输入先过参考检查再计时，取自 [KernelBench](https://proceedings.mlr.press/v267/ouyang25a.html)。本库以单次算子调用为计时单位，服务级评测另需请求与批调度记录及模型质量门槛，见 [MLPerf Inference](https://docs.mlcommons.org/inference/submission/)。
 
 ## 算子选择与可验证主张
 
@@ -47,7 +37,9 @@ GQA、分页、GDN 和 MLA 的建模依据分别见 [FlashAttention](https://arx
 - W4A16 的偶数 K 位置取字节低半，奇数取高半，按组计算 `FP16((q − zero) * scale)`。设备参数使用等价的 UINT32 打包与 FP16 元数据。尾 K 的对齐填充用零激活遮蔽。Conv2D 使用 NCHW 输入输出、OIHW 权重，组间独立。
 - CSA Full/Reindex 对候选行累积 index heads 的加权正部内积，选中后和局部窗口一起参加注意力。Reuse 接受已排序 ID。MSA 每个 query/KV 组只用可见 token 的索引内积计算块最大值，按分数及 ID 选择块，再执行块内注意力。mHC 返回预混合 `a @ X` 和流更新 `R @ X + b ⊗ u`。
 
-CPU 参考由 PyTorch 独立计算，GDN 的参考在每步按接口约定使用 FP32 状态。验收检查所有输出的形状、类型和有限性。路由索引与 gather 结果逐位比较。其余输出同时满足逐元素容差 `atol + rtol × |reference|` 和张量 NRMSE 上限 0.02。每个种子都检查调用前后的输入摘要。分页尾槽、非法页、GDN 状态续算、W4 半字节、同分排序和未来 token 隔离另有边界用例。[验收代码](validation.py) · [边界回执](evidence/edges.json)
+CPU 参考由 PyTorch 独立计算，GDN 的参考在每步按接口约定使用 FP32 状态。验收检查所有输出的形状、类型和有限性。路由索引与 gather 结果逐位比较。其余输出同时满足逐元素容差 `atol + rtol × |reference|` 和张量 NRMSE 上限 0.02。每个种子都检查调用前后的输入摘要。[验收代码](validation.py)
+
+另有六项边界用例，覆盖分页尾槽与非法页、GDN 状态续算、W4 半字节、同分排序、未来 token 隔离以及 gather 的重复和非法索引。用 `tilelang.jit.tpu_cmodel` 启动私有 CModel 进程，在进程内以 `python3 -m tpu_benchmark.check_edges` 运行，传入 `rv` 或 `tpukernel`。[边界用例](check_edges.py) · [边界回执](evidence/edges.json)
 
 ## 配置来源与采集范围
 
@@ -73,6 +65,6 @@ CPU 参考由 PyTorch 独立计算，GDN 的参考在每步按接口约定使用
 
 **完整调用**从 Python 主机张量开始，计入主机编排、各阶段的模块装卸、设备传输、设备执行和输出整理。每份输入预热 2 次，采集 7 次。两种口径都在计时前完成编译和 CPU 参考计算，并核对采样前及最后一次调用的输出。每个板卡进程还要通过运行前后的设备检查。
 
-原始回执以 µs 保存，图表统一使用 ms。每块先取两个种子各自的中位数并等权平均，再取各块的中位数作为 P50。P10 和 P90 按原始样本的秩计算。配对实验在同块内按同一输入相除，再汇总各块的比值。跨日差异需要同程序复测来估计。CModel 只做数值验收。[时延图表](EVALUATIONS.md)
+原始回执以 µs 保存，图表统一使用 ms。每块先取两个种子各自的中位数并等权平均，再取各块的中位数作为 P50。P10 和 P90 按原始样本的秩计算，样本合并同一测量块内两份输入及其重复调用。多块配置再合并各块，区间因此还包含块间漂移。配对实验在同块内按同一输入相除，再汇总各块的比值。跨日差异需要同程序复测来估计。CModel 只做数值验收。[时延图表](EVALUATIONS.md)
 
 GEMM 的逻辑 TFLOP/s 使用 `2MNK`，gather 的逻辑 GB/s 使用选中输出的字节数。采集时关闭 profiler。报告逐引擎活跃率、重叠和物理带宽前，需要用矩阵、向量、连续与间接 DMA 校准事件覆盖、共同时间轴、时钟和事务字节。[Roofline 原文](https://escholarship.org/uc/item/5tz795vq)
