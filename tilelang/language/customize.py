@@ -840,8 +840,8 @@ def ppl_rsqrt(out, inp):
 
 @T.macro
 def _dq2_impl(out, src_packed, offset_scale, gsize):
-    # One EU per row; four columns hold integer codes, FP32 codes, offset,
-    # and scale. Expose all scratch writes to lifetime/address analysis.
+    # One EU per row holds integer codes, FP32 codes, offset, and scale.
+    # Expose all scratch writes to lifetime/address analysis.
     scratch = T.alloc_shared((out.shape[0], 16), "float32")
     T.call_extern("handle", "tl.tpu.dq2", _tpu_tensor_region(out, "w"),
                   _tpu_tensor_region(src_packed, "r"),
@@ -859,11 +859,9 @@ def ppl_dq2(out, src_packed, offset_scale, gsize):
     offset/scale. These halves are bit representations, not integer values.
     Group size is positive and divides K.
 
-    RV uses ordinary integer AND/shift/conversion and FP32 arithmetic, then
-    rounds once to the destination dtype. No DQ2 instruction is emitted.
-    UINT16/UINT32 packing permits callers to avoid UINT8 global transfers;
-    it does not establish PCIe safety. TPU-Kernel retains the vendor UINT8
-    lowering, whose BM1690E hardware implementation is not validated.
+    RV and BM1690E TPU-Kernel use integer unpacking and FP32 arithmetic for
+    dequantization. TPU-Kernel supports group sizes 32, 64, 128, and 256.
+    BM1690 uses the SDK's UINT8 TPU-Kernel instruction.
     """
     for name, buffer in (("out", out), ("src", src_packed),
                          ("offset_scale", offset_scale)):

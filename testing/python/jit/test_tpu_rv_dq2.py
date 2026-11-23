@@ -1,10 +1,9 @@
 # Copyright (c) Tile-AI Corporation.
 # Licensed under the MIT License.
-"""RV DQ2 fallback: pytest is compile-only; --case launches CModel only.
+"""DQ2 lowering tests: pytest is compile-only; --case launches CModel only.
 
-Each numerical case must run in a fresh process under
-python -m tilelang.jit.tpu_cmodel --output-dir /absolute/new/result -- python ... . No PCIe entry point is
-provided: UINT8 transfers and this new RV sequence are not board-validated.
+Run each numerical case in a fresh process with
+``python -m tilelang.jit.tpu_cmodel --output-dir /absolute/new/result -- python ...``.
 """
 import argparse
 import json
@@ -15,6 +14,7 @@ import tilelang
 import tilelang.language as T
 
 TARGET = "tpu -mcpu=bm1690e -tpu-programming-model=rv"
+TPUKERNEL_TARGET = "tpu -mcpu=bm1690e -tpu-programming-model=tpukernel"
 PACKINGS = ("uint8", "uint16", "uint32")
 DTYPES = ("float16", "bfloat16")
 # Byte exhaustion, lane boundary, non-word-aligned groups, supported vendor
@@ -59,12 +59,22 @@ def test_rv_dq2_source(packing, dtype):
     assert "dq_col * 2" in source
 
 
+@pytest.mark.parametrize("packing", PACKINGS)
+def test_bm1690e_tpukernel_dq2_uses_software_unpacking(packing):
+    source = tilelang.lower(
+        make_kernel(packing), target=TPUKERNEL_TARGET, runtime_mode="cmodel").kernel_source
+    assert "tpu_bdc_f16_group_dequant(" not in source
+    for instruction in ("tpu_bdc_logical_shift_C(", "tpu_bdc_and_C(", "tpu_bdc_cast(",
+                        "tpu_bdc_fp_sub(", "tpu_bdc_fp_mul("):
+        assert instruction in source
+
+
 @pytest.mark.parametrize("packing", ("uint16", "uint32"))
-def test_tpukernel_rejects_wide_packing(packing):
+def test_bm1690_tpukernel_rejects_wide_packing(packing):
     with pytest.raises(Exception, match="TPU-Kernel requires UINT8 packing"):
         tilelang.lower(
             make_kernel(packing),
-            target="tpu -mcpu=bm1690e -tpu-programming-model=tpukernel",
+            target="tpu -mcpu=bm1690 -tpu-programming-model=tpukernel",
             runtime_mode="cmodel")
 
 
@@ -117,7 +127,7 @@ def test_gptq_default_packing_matches_builder_and_byte_oracle():
         rtol=0)
 
 
-def numeric_case(case):
+def numeric_case(case, target=TARGET):
     packing, dtype, rows, width, group = CASES[case]
     words = width // (getattr(torch, packing).itemsize * 2)
     # Exhaust all byte patterns, including 0x1f,0x8f,0xff (right-shift rounding
@@ -146,7 +156,7 @@ def numeric_case(case):
     kernel = tilelang.compile(
         make_kernel(packing, dtype, rows, width, group),
         out_idx=[2],
-        target=TARGET,
+        target=target,
         runtime_mode="cmodel")
     actual = kernel(p, quant)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
@@ -198,6 +208,10 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--case", type=int, choices=range(len(CASES)))
     mode.add_argument("--gptq-case", type=int, choices=range(12))
+    parser.add_argument("--backend", choices=("rv", "tpukernel"), default="rv")
     args = parser.parse_args()
-    result = numeric_case(args.case) if args.case is not None else gptq_case(args.gptq_case)
+    if args.gptq_case is not None and args.backend != "rv":
+        parser.error("--gptq-case uses the RV demo")
+    target = TPUKERNEL_TARGET if args.backend == "tpukernel" else TARGET
+    result = numeric_case(args.case, target) if args.case is not None else gptq_case(args.gptq_case)
     print(json.dumps(result), flush=True)

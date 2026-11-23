@@ -337,6 +337,68 @@ void CodeGenTileLangTPU::EmitTPUKernelScalar(const std::string &operation,
   stream << "}\n";
 }
 
+void CodeGenTileLangTPU::EmitTPUKernelSoftwareDQ2(
+    const std::string &dst, const std::string &packed, const std::string &quant,
+    const std::string &scratch, DataType dtype, DataType packed_dtype,
+    int width, int group) {
+  const int word_bytes = packed_dtype.bits() / 8;
+  const int codes_per_word = packed_dtype.bits() / 4;
+  const int group_words = group / codes_per_word;
+  // Tensor strides count elements, so the integer view of FP32 scratch
+  // needs a wider stride when the packed words are UINT8 or UINT16.
+  const int codes_stride_factor = 4 / word_bytes;
+  const std::string word_type = "DT_UINT" + std::to_string(packed_dtype.bits());
+  // Four packed words and four FP32 values fit alongside the two group
+  // parameters in each row of the FP32 (N, 16) scratch tile.
+  PrintIndent();
+  stream << "{\n"
+         << "const dim4 dq_packed_stride = " << packed << ".stride;\n"
+         << "const dim4 dq_quant_stride = {.n=" << quant << ".stride.n * 2, .c="
+         << quant << ".stride.c * 2, .h=" << quant << ".stride.h * 2, .w=1};\n"
+         << "const dim4 dq_scratch_stride = " << scratch << ".stride;\n"
+         << "const dim4 dq_codes_stride = {dq_scratch_stride.n * " << codes_stride_factor
+         << ", dq_scratch_stride.c * " << codes_stride_factor
+         << ", dq_scratch_stride.h * " << codes_stride_factor << ", 1};\n"
+         << "const dim4 dq_broadcast = {.n=" << scratch << ".stride.n, .c="
+         << scratch << ".stride.c, .h=" << scratch << ".stride.h, .w=0};\n"
+         << "const dim4 dq_out_stride = {.n=" << dst << ".stride.n, .c="
+         << dst << ".stride.c, .h=" << dst << ".stride.h, .w=" << codes_per_word
+         << "};\n"
+         << "const local_addr_t dq_codes = " << scratch << ".addr;\n"
+         << "const local_addr_t dq_values = dq_codes + 16;\n"
+         << "const local_addr_t dq_offset = dq_values + 16;\n"
+         << "const local_addr_t dq_scale = dq_offset + 4;\n"
+         << "const scalar_t dq_mask = {.u32=15};\n"
+         << "const dim4 dq_parameters = {.n=1, .c=" << dst << ".shape.c, .h=1, .w=1};\n"
+         << "const dim4 dq_shape = {.n=1, .c=" << dst << ".shape.c, .h=1, .w=4};\n"
+         << "for (int dq_group = 0; dq_group < " << width / group << "; ++dq_group) {\n"
+         << "  tpu_bdc_cast(dq_offset, " << quant << ".addr + dq_group * 4, "
+         << "&dq_parameters, &dq_scratch_stride, &dq_quant_stride, DT_FP32, DT_FP16, RM_HALF_TO_EVEN);\n"
+         << "  tpu_bdc_cast(dq_scale, " << quant << ".addr + dq_group * 4 + 2, "
+         << "&dq_parameters, &dq_scratch_stride, &dq_quant_stride, DT_FP32, DT_FP16, RM_HALF_TO_EVEN);\n"
+         << "  const int dq_begin = dq_group * " << group_words << ";\n"
+         << "  for (int dq_word = dq_begin; dq_word < dq_begin + " << group_words
+         << "; dq_word += 4) {\n"
+         << "    for (int dq_nibble = 0; dq_nibble < " << codes_per_word << "; ++dq_nibble) {\n"
+         << "      const int dq_col = dq_word * " << codes_per_word << " + dq_nibble;\n"
+         << "      tpu_bdc_logical_shift_C(dq_codes, " << packed
+         << ".addr + dq_word * " << word_bytes
+         << ", -4 * dq_nibble, &dq_shape, &dq_codes_stride, &dq_packed_stride, "
+         << word_type << ", " << word_type << ", RM_TOWARDS_ZERO);\n"
+         << "      tpu_bdc_and_C(dq_codes, dq_codes, dq_mask, &dq_shape, &dq_codes_stride, "
+         << "&dq_codes_stride, " << word_type << ");\n"
+         << "      tpu_bdc_cast(dq_values, dq_codes, &dq_shape, &dq_scratch_stride, "
+         << "&dq_codes_stride, DT_FP32, " << word_type << ", RM_HALF_TO_EVEN);\n"
+         << "      tpu_bdc_fp_sub(dq_values, dq_values, dq_offset, &dq_shape, "
+         << "&dq_scratch_stride, &dq_scratch_stride, &dq_broadcast, DT_FP32);\n"
+         << "      tpu_bdc_fp_mul(dq_values, dq_values, dq_scale, &dq_shape, "
+         << "&dq_scratch_stride, &dq_scratch_stride, &dq_broadcast, DT_FP32);\n"
+         << "      tpu_bdc_cast(" << dst << ".addr + dq_col * 2, dq_values, &dq_shape, "
+         << "&dq_out_stride, &dq_scratch_stride, " << TPUKernelDTypeName(dtype)
+         << ", DT_FP32, RM_HALF_TO_EVEN);\n"
+         << "    }\n  }\n}\n}\n";
+}
+
 // The former TPU-Kernel-only entry point was named TryEmitTPUKernelSemantic.
 // Portable operations now dispatch through this shared selector.
 bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
@@ -496,11 +558,18 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
                 dst_operand.dtype, packed_operand.dtype, k_extent, gsize);
       return true;
     }
-    ICHECK_EQ(packed_operand.dtype, DataType::UInt(8))
-        << op_name << " TPU-Kernel requires UINT8 packing";
-    // Mirrors the guard the reference build emits before the call.
     ICHECK(gsize == 32 || gsize == 64 || gsize == 128 || gsize == 256)
         << op_name << " requires gsize to be 32, 64, 128, or 256, got " << gsize;
+    if (target_chip_ == "bm1690e") {
+      // The BM1690E SDK provides a diagnostic stub for the DQ2 instruction.
+      EmitTPUKernelSoftwareDQ2(dst_operand.descriptor, packed_operand.descriptor,
+                              scale_operand.descriptor, scratch.descriptor,
+                              dst_operand.dtype, packed_operand.dtype, k_extent,
+                              gsize);
+      return true;
+    }
+    ICHECK_EQ(packed_operand.dtype, DataType::UInt(8))
+        << op_name << " TPU-Kernel requires UINT8 packing";
     // Argument order and the DT_UINT4 src type follow the reference call:
     //   tpu_bdc_f16_group_dequant(dst, src, quant, &shape, src_dtype,
     //                             dst_dtype, group)

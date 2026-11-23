@@ -147,6 +147,11 @@ private:
   void EmitRVDQ2(const std::string &dst, const std::string &packed,
                  const std::string &quant, const std::string &scratch,
                  DataType dtype, DataType packed_dtype, int width, int group);
+  void EmitTPUKernelSoftwareDQ2(const std::string &dst,
+                               const std::string &packed,
+                               const std::string &quant,
+                               const std::string &scratch, DataType dtype,
+                               DataType packed_dtype, int width, int group);
   // KV-cache write for paged attention: scatter local rows into a global cache
   // using an index table.  `rows` is the number of source rows the DMA walks;
   // the instruction scatters nothing when it is zero.
