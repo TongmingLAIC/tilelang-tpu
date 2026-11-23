@@ -6,7 +6,7 @@ import re
 from benchmark.tpu_ops.build import build_runner, command, digest
 from benchmark.tpu_ops.command_safety import require_board_source
 
-from .operators import kernels
+from .operators import build_program
 
 
 SAMPLES = re.compile(r"^TPU_BENCH_SAMPLES_US=(\[.*\])$", re.M)
@@ -19,8 +19,9 @@ def tensor_bytes(tensor):
 
 
 class ResidentCall:
-    def __init__(self, case, runtime, directory, warmups, repeats):
+    def __init__(self, case, runtime, directory, warmups, repeats, backend):
         self.case = case
+        self.backend = backend
         self.runtime = runtime
         self.directory = directory
         self.warmups = warmups
@@ -38,10 +39,10 @@ class ResidentCall:
             previous = directory.parent / "cmodel"
             source = previous / "kernel.c"
             audit = previous / "command-epoch-audit.json"
-            require_board_source({"case": spec, "model": self.case["model"], "implementation": "tilelang"},
+            require_board_source({"case": spec, "model": self.backend, "implementation": "tilelang"},
                                  source.read_text(), digest(source), json.loads(audit.read_bytes()) if audit.is_file() else None)
-        program = getattr(kernels, method)(*arguments)
-        self.build = build_runner(spec, {}, directory, os.environ["PPL_PROJECT_ROOT"], self.case["model"],
+        program = build_program(method, arguments)
+        self.build = build_runner(spec, {}, directory, os.environ["PPL_PROJECT_ROOT"], self.backend,
                                   self.runtime, "tilelang", program=program)
         self.build["physical_tensors"] = [
             {"shape": list(x.shape), "dtype": str(x.dtype).removeprefix("torch."), "bytes": x.numel() * x.element_size()}

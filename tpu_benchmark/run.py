@@ -15,6 +15,14 @@ import time
 
 from .catalog import DEFINITIONS, ROOT, WORKLOADS, definitions, workloads
 
+BACKENDS = ("tpukernel", "rv")
+
+
+def selected_backends(case, requested):
+    if requested == "both":
+        return BACKENDS
+    return (requested or case["model"],)
+
 
 def read(path):
     return json.loads(path.read_bytes())
@@ -74,24 +82,28 @@ def run_worker(args):
     import torch
 
     from .native import ResidentCall, tensor_bytes
-    from .operators.baseline import Engine
-    from .operators.baseline import run_operator
+    from .operators import Engine, run_operator
     from .operators.reference import fixtures, reference
     from .validation import output_contract
 
     torch.set_num_threads(1)
     case = workloads()[args.case]
+    args.backend = args.backend or case["model"]
+    scope = "complete" if args.timing == "call" else case["scope"]
     if args.runtime == "cmodel":
         from tilelang.jit.tpu_cmodel import require_private_cmodel
         require_private_cmodel()
     fingerprint = read(args.out / "provenance.json")
-    destination = task_dir(args, args.case, args.schedule, args.seed)
+    if fingerprint["identity"].get("timing", "registered") != args.timing:
+        raise RuntimeError("worker timing differs from the registered run")
+    destination = task_dir(args, args.case, args.schedule, args.seed, args.backend)
     destination.mkdir(parents=True, exist_ok=True)
     result = {"status": "error", "runtime": args.runtime, "case": args.case, "seed": args.seed,
-              "schedule": args.schedule, "scope": case["scope"], "model": case["model"],
+              "schedule": args.schedule, "scope": scope, "model": args.backend,
+              "backend": args.backend, "registered_model": case["model"],
               "identity_sha256": fingerprint["sha256"], "phase": "fixture", "block": args.block,
               "module_lifecycle": "switch_active" if args.runtime == "cmodel" else
-                                  ("resident" if case["scope"] == "resident" else "per_dispatch")}
+                                  ("resident" if scope == "resident" else "per_dispatch")}
     try:
         inputs = fixtures(case["family"], case, definitions()["version"], args.seed)
         ref = reference(case["family"], case["shape"], inputs)
@@ -101,21 +113,21 @@ def run_worker(args):
         prior = None
         if args.runtime == "pcie":
             prior = read(destination.parent / "cmodel/receipt.json")
-            fields = ("case", "seed", "schedule", "scope", "model", "identity_sha256",
-                      "input_sha256", "reference_sha256")
+            fields = ("case", "seed", "schedule", "scope", "model", "backend",
+                      "identity_sha256", "input_sha256", "reference_sha256")
             if prior["status"] != "passed" or any(result[field] != prior[field] for field in fields):
                 raise RuntimeError("PCIe requires the matching correctness receipt")
         native = None
-        if case["scope"] == "resident":
+        if scope == "resident":
             n = args.resident_warmups if prior else 0
             r = args.resident_repeats if prior else 0
-            native = ResidentCall(case, args.runtime, destination, n, r)
+            native = ResidentCall(case, args.runtime, destination, n, r, args.backend)
         src = prior.get("sources") if prior and not native else None
 
         def call():
             return run_operator(engine, case["family"], case["shape"], inputs)
 
-        engine = Engine(args.runtime, case["model"], sources=src, dispatch=native, schedule=args.schedule)
+        engine = Engine(args.runtime, args.backend, sources=src, dispatch=native, schedule=args.schedule)
         result["phase"] = "first_call"
         first = call()
         result["dispatches_per_call"] = engine.dispatches
@@ -171,9 +183,18 @@ def run_worker(args):
         put(destination / "receipt.json", result)
 
 
-def task_dir(args, name, strategy, seed):
+def attempt_root(out, name, strategy, seed, backend):
+    """Attempts for one task. A backend other than the registered one gets its own subtree,
+    so historical receipts stay where the reporting expects them."""
+    root = out / "runs" / name / strategy / f"seed-{seed}"
+    return root if backend == workloads()[name]["model"] else root / backend
+
+
+def task_dir(args, name, strategy, seed, backend=None):
+    """Attempt directory. ``backend`` falls back to the requested, then the registered one."""
+    backend = backend or getattr(args, "backend", None) or workloads()[name]["model"]
     suffix = "cmodel" if args.runtime == "cmodel" else f"pcie-{args.block}"
-    return args.out / "runs" / name / strategy / f"seed-{seed}" / suffix
+    return attempt_root(args.out, name, strategy, seed, backend) / suffix
 
 
 def worker_environment(runtime):
@@ -211,23 +232,27 @@ def board_health():
 
 
 def run_task(args, task):
-    name, strategy, seed = task
-    output = task_dir(args, name, strategy, seed)
+    name, strategy, seed, backend = task
+    output = task_dir(args, name, strategy, seed, backend)
     case = workloads()[name]
-    row = {"case": name, "schedule": strategy, "seed": seed, "block": args.block, "runtime": args.runtime,
-           "started_utc": datetime.now(timezone.utc).isoformat(), "status": "not_measured"}
+    row = {"case": name, "schedule": strategy, "seed": seed, "backend": backend, "block": args.block,
+           "runtime": args.runtime, "started_utc": datetime.now(timezone.utc).isoformat(),
+           "status": "not_measured"}
     if output.exists():
         # A worker can write a receipt before its exit and the post-run board check.
         row["status"] = "interrupted_unindexed"
         return row
     if args.runtime == "pcie":
-        gates = [output.parent.parent / f"seed-{sample}/cmodel/receipt.json" for sample in definitions()["seeds"]]
+        gates = [attempt_root(args.out, name, strategy, sample, backend) / "cmodel/receipt.json"
+                 for sample in definitions()["seeds"]]
         if any(not p.is_file() or read(p)["status"] != "passed" for p in gates):
             row["status"] = "cmodel_gate_missing_or_failed"
             return row
     output.parent.mkdir(parents=True, exist_ok=True)
+    timing = getattr(args, "timing", "registered")
     cmd = [sys.executable, "-m", "tpu_benchmark.run", args.runtime, "--worker", "--out", str(args.out),
-           "--case", name, "--schedule", strategy, "--seed", str(seed), "--block", str(args.block)]
+           "--case", name, "--schedule", strategy, "--seed", str(seed), "--block", str(args.block),
+           "--backend", backend, "--timing", timing]
     for opt in ("resident_warmups", "resident_repeats", "complete_warmups", "complete_repeats"):
         cmd += [f"--{opt.replace('_', '-')}", str(getattr(args, opt))]
     env = worker_environment(args.runtime)
@@ -262,7 +287,7 @@ def run_task(args, task):
             row["status"] = "worker_exit_failed"
     else:
         row["status"] = "worker_exit_failed"
-    row["scope"] = case["scope"]
+    row["scope"] = "complete" if timing == "call" else case["scope"]
     return row
 
 
@@ -276,18 +301,31 @@ def run_panel(args, cases):
         return execute_panel(args, cases)
 
 
+def task_key(row, cases_by_id):
+    """Identity of one attempt. Receipts written before the backend dimension existed
+    keep their registered backend."""
+    backend = row.get("backend") or row.get("model") or cases_by_id[row["case"]]["model"]
+    return row["case"], row["schedule"], row["seed"], backend
+
+
 def execute_panel(args, cases):
+    cases_by_id = workloads()
+    requested = getattr(args, "backend", None)
+    timing = getattr(args, "timing", "registered")
     path = args.out / "provenance.json"
     ident = identity()
+    if timing == "call":
+        ident = {**ident, "timing": timing}
     fingerprint = {"identity": ident, "sha256": sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()}
     if not path.exists() and args.runtime == "cmodel":
         put(path, fingerprint)
     elif not path.exists() or read(path) != fingerprint:
         raise RuntimeError("the output directory belongs to a different benchmark build")
-    plan = [(case["id"], schedule, seed) for case in cases
-            for schedule in case.get("schedules", ["default"]) for seed in definitions()["seeds"]]
+    plan = [(case["id"], schedule, seed, backend) for case in cases
+            for schedule in case.get("schedules", ["default"]) for seed in definitions()["seeds"]
+            for backend in selected_backends(case, requested)]
     if args.runtime == "pcie":
-        # Randomize case order and alternate paired schedules within each seed.
+        # Alternate the first backend and schedule across seeds and blocks.
         rng = random.Random(57811 + args.block)
         cases = list(cases)
         rng.shuffle(cases)
@@ -295,20 +333,24 @@ def execute_panel(args, cases):
         for case in cases:
             for slot, seed in enumerate(definitions()["seeds"]):
                 schedules = case.get("schedules", ["default"])
+                backends = selected_backends(case, requested)
                 if (slot + args.block) % 2:
                     schedules = schedules[::-1]
-                plan.extend((case["id"], schedule, seed) for schedule in schedules)
+                    backends = backends[::-1]
+                plan.extend((case["id"], schedule, seed, backend) for schedule in schedules
+                            for backend in backends)
     index = args.out / ("cmodel-index.json" if args.runtime == "cmodel" else f"pcie-index-{args.block}.json")
     existing = read(index) if index.is_file() and args.resume else []
     if index.exists() and not args.resume:
         raise FileExistsError(f"preserve {index} by using --resume or a new directory")
-    by_key = {(row["case"], row["schedule"], row["seed"]): row for row in existing}
+    by_key = {task_key(row, cases_by_id): row for row in existing}
     pending = [task for task in plan if task not in by_key]
 
     def record(task, row):
         by_key[task] = row
         put(index, list(by_key.values()))
-        print(f"{args.runtime} {row['case']} {row['schedule']} {row['seed']} {row['status']}", flush=True)
+        print(f"{args.runtime} {row['case']} {row['schedule']} {row['seed']} "
+              f"{row.get('backend', '')} {row['status']}", flush=True)
 
     # On recovery, a distinct block ID preserves the interrupted block and its logs.
     if args.runtime == "pcie":
@@ -320,11 +362,17 @@ def execute_panel(args, cases):
             sampling = {name: getattr(args, name) for name in (
                 "resident_warmups", "resident_repeats", "complete_warmups", "complete_repeats")}
             registered = {"sampling": sampling, "tasks": [list(task) for task in plan]}
+            if timing == "call":
+                registered["timing"] = timing
             driver = Path("/sys/module/sgcard/version")
             if driver.is_file():
                 registered["driver_version"] = driver.read_text().strip()
             if plan_path.exists():
-                if read(plan_path) != registered:
+                stored = read(plan_path)
+                # Plans written before the backend dimension list three fields per task.
+                stored["tasks"] = [list(t) + ([cases_by_id[t[0]]["model"]] if len(t) == 3 else [])
+                                   for t in stored["tasks"]]
+                if stored != registered:
                     raise ValueError("retain the original plan or choose a new block ID")
             else:
                 put(plan_path, registered)
@@ -353,6 +401,10 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--queue", type=Path)
     parser.add_argument("--block", type=int, default=0)
+    parser.add_argument("--backend", choices=(*BACKENDS, "both"),
+                        help="select TPU-Kernel, RV or both for every configuration")
+    parser.add_argument("--timing", choices=("call", "registered"),
+                        help="measure a full operator call or follow the registered endpoints")
     parser.add_argument("--seed", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--schedule", default="default", help=argparse.SUPPRESS)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -361,6 +413,7 @@ def main():
     parser.add_argument("--complete-warmups", type=int, default=2)
     parser.add_argument("--complete-repeats", type=int, default=7)
     args = parser.parse_args()
+    args.timing = args.timing or ("call" if args.backend else "registered")
     all_cases = workloads()
     if args.case and not set(args.case) <= all_cases.keys():
         parser.error("unknown case ID")
@@ -375,7 +428,11 @@ def main():
         parser.error("workload selection is empty")
     if args.runtime == "list":
         for case in cases:
-            print(json.dumps(case, separators=(",", ":")))
+            for backend in selected_backends(case, args.backend):
+                view = {**case, "model": backend}
+                if args.timing == "call":
+                    view["scope"] = "complete"
+                print(json.dumps(view, separators=(",", ":")))
         return 0
     if not args.out or args.jobs < 1 or args.block < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("run requires a results directory and positive job count and timeout")
@@ -383,8 +440,10 @@ def main():
         parser.error("repeats must be positive and warmups nonnegative")
     args.out = args.out.resolve()
     if args.worker:
-        if len(cases) != 1 or args.seed not in definitions()["seeds"] or args.schedule not in cases[0].get("schedules", ["default"]):
-            parser.error("invalid worker case, seed or schedule")
+        if (len(cases) != 1 or args.seed not in definitions()["seeds"]
+                or args.schedule not in cases[0].get("schedules", ["default"])
+                or args.backend not in BACKENDS):
+            parser.error("invalid worker case, seed, schedule or backend")
         args.case = cases[0]["id"]
         return run_worker(args)
     return run_panel(args, cases)

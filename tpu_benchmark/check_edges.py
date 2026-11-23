@@ -5,7 +5,8 @@ import json
 import torch
 from tilelang.jit.tpu_cmodel import require_private_cmodel
 
-from .operators.baseline import Engine, run_operator
+from .operators import Engine, run_operator
+from .operators.gather import gather
 from .operators.reference import fixtures, reference
 
 DIAGNOSTICS = {
@@ -31,9 +32,9 @@ def check_rv(engine):
     torch.testing.assert_close(run_operator(engine, "w4a16", s, x)["y"], original, rtol=0, atol=0)
     table = torch.arange(16, dtype=torch.float32).view(4, 4).bfloat16()
     indices = torch.tensor([3, 0, 3, 1], dtype=torch.int32)
-    torch.testing.assert_close(engine.gather(table, indices), table[indices.long()], rtol=0, atol=0)
+    torch.testing.assert_close(gather(engine, table, indices), table[indices.long()], rtol=0, atol=0)
     try:
-        engine.gather(table, torch.tensor([4]))
+        gather(engine, table, torch.tensor([4]))
     except ValueError:
         pass
     else:
@@ -100,13 +101,14 @@ def check_tpukernel(engine):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", choices=("rv", "tpukernel"))
+    parser.add_argument("backend", choices=("rv", "tpukernel"))
     args = parser.parse_args()
     require_private_cmodel()
     torch.set_num_threads(1)
-    engine = Engine("cmodel", args.model)
-    passed = check_rv(engine) if args.model == "rv" else check_tpukernel(engine)
-    print("EDGE_RESULT " + json.dumps({"model": args.model, "passed": passed, "sources": engine.source_hashes()}))
+    engine = Engine("cmodel", args.backend)
+    passed = check_rv(engine) if args.backend == "rv" else check_tpukernel(engine)
+    print("EDGE_RESULT " + json.dumps({"model": args.backend, "passed": passed,
+                                       "sources": engine.source_hashes()}))
 
 
 if __name__ == "__main__":

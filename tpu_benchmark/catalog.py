@@ -42,8 +42,8 @@ def workloads(path=WORKLOADS):
             raise ValueError(f"{name}: value head count must divide into key groups")
         if family == "conv2d" and (shape["Ci"] % shape["groups"] or shape["Co"] % shape["groups"]):
             raise ValueError(f"{name}: channels must divide into convolution groups")
-        if family == "w4a16" and (case["model"] != "rv" or shape["G"] % 32):
-            raise ValueError(f"{name}: RV W4A16 requires groups divisible by 32")
+        if family == "w4a16" and shape["G"] % 32:
+            raise ValueError(f"{name}: W4A16 requires groups divisible by 32")
         if case["model"] not in {"rv", "tpukernel"}:
             raise ValueError(f"{name}: unknown programming model")
         if case["scope"] not in {"resident", "complete"} or case["split"] not in {"development", "public_validation"}:
