@@ -1,198 +1,332 @@
-# 工作负载执行覆盖和时延
+# BM1690E 逐算子时延
 
-| 算子 | 登记 | CModel 双输入通过 | 实板计划 | 实板双输入计时 |
+表中时延均来自实板。P50 先在每个种子内取中位数，再对两个种子等权汇总，最后取各块的中位数。P10–P90 是原始时延样本的分位数。驻留同步与完整调用各有计时起点，详见[计时协议](DESIGN.md#计时与利用率)。逐形状参数见[工作负载目录](WORKLOADS.md)。
+
+图中圆点表示 P50，横线覆盖 P10 到 P90。每个面板在横轴标明计时单位和刻度。
+
+| 算子 | CModel 双种子通过 | 首轮实板 | 补测实板 | 实板合计 |
 | --- | ---: | ---: | ---: | ---: |
-| gemm | 20 | 20 | 16 | 16 |
-| rmsnorm | 16 | 16 | 13 | 13 |
-| ffn | 7 | 7 | 4 | 4 |
-| gqa_prefill | 13 | 13 | 8 | 8 |
-| paged_decode | 14 | 14 | 8 | 8 |
-| gdn | 12 | 12 | 6 | 6 |
-| moe | 8 | 8 | 4 | 4 |
-| w4a16 | 8 | 8 | 6 | 6 |
-| conv2d | 9 | 9 | 8 | 8 |
-| mla_decode | 8 | 8 | 5 | 5 |
-| csa_decode | 9 | 9 | 6 | 6 |
-| msa_prefill | 7 | 7 | 4 | 4 |
-| mhc | 6 | 6 | 4 | 4 |
-| add_rmsnorm | 12 | 12 | 9 | 9 |
-| row_gather | 12 | 12 | 12 | 12 |
+| [GEMM](#gemm) | 20/20 | 16/16 | 4/4 | 20/20 |
+| [RMSNorm](#rmsnorm) | 16/16 | 13/13 | 3/3 | 16/16 |
+| [SwiGLU FFN](#ffn) | 7/7 | 4/4 | 3/3 | 7/7 |
+| [GQA prefill](#gqa_prefill) | 13/13 | 8/8 | 5/5 | 13/13 |
+| [Paged GQA decode](#paged_decode) | 14/14 | 8/8 | 6/6 | 14/14 |
+| [GDN](#gdn) | 12/12 | 6/6 | 6/6 | 12/12 |
+| [MoE](#moe) | 8/8 | 4/4 | 4/4 | 8/8 |
+| [W4A16](#w4a16) | 8/8 | 6/6 | 2/2 | 8/8 |
+| [Conv2D](#conv2d) | 9/9 | 8/8 | 1/1 | 9/9 |
+| [MLA decode](#mla_decode) | 8/8 | 5/5 | 3/3 | 8/8 |
+| [CSA-style decode](#csa_decode) | 9/9 | 6/6 | 3/3 | 9/9 |
+| [MSA-style prefill](#msa_prefill) | 7/7 | 4/4 | 3/3 | 7/7 |
+| [mHC mixing](#mhc) | 6/6 | 4/4 | 2/2 | 6/6 |
+| [Add + RMSNorm](#add_rmsnorm) | 12/12 | 9/9 | 3/3 | 12/12 |
+| [Row gather](#row_gather) | 12/12 | 12/12 | — | 12/12 |
 
-GEMM 的工作率按逻辑 FLOP 计算，gather 的工作率按选中输出的字节计算，两者均使用本行计时边界。
+## gemm
 
-| 登记配置 | 调度 | 边界 | CModel | 最大 NRMSE | 实板状态 | 实板块/次数 | P50 (µs) | P10–P90 (µs) | 逻辑工作率 |
-| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `gemm_throughput` | default | complete | 2 passed | 2.47e-05 | passed | 1 / 14 | 313428.259 | 309682.286–315083.652 | 0.0274 TFLOP/s |
-| `gemm_tail` | default | complete | 2 passed | 2.38e-05 | passed | 1 / 14 | 162850.070 | 161298.886–168703.136 | 0.00681 TFLOP/s |
-| `gemm_prefill` | default | complete | 2 passed | 5.38e-05 | passed | 1 / 14 | 1253307.340 | 1250057.546–1301660.388 | 0.0274 TFLOP/s |
-| `gemm_trace_m1_n4096_k4096` | default | resident | 2 passed | 6.16e-05 | passed | 3 / 384 | 2261.609 | 2230.857–2296.681 | 0.0148 TFLOP/s |
-| `gemm_trace_m1_n4096_k4096` | wide_k | resident | 2 passed | 6.16e-05 | passed | 3 / 384 | 1524.873 | 1520.217–1566.775 | 0.022 TFLOP/s |
-| `gemm_trace_m2_n4096_k4096` | default | resident | 2 passed | 8.67e-05 | 计划外 | — | — | — | — |
-| `gemm_trace_m7_n4096_k4096` | default | resident | 2 passed | 1.04e-04 | passed | 3 / 384 | 2251.441 | 2220.645–2277.734 | 0.104 TFLOP/s |
-| `gemm_trace_m7_n4096_k4096` | wide_k | resident | 2 passed | 1.04e-04 | passed | 3 / 384 | 1524.136 | 1518.863–1538.310 | 0.154 TFLOP/s |
-| `gemm_trace_m16_n4096_k4096` | default | resident | 2 passed | 2.76e-05 | passed | 1 / 128 | 2254.362 | 2220.065–2279.466 | 0.238 TFLOP/s |
-| `gemm_trace_m32_n4096_k4096` | default | resident | 2 passed | 6.75e-05 | passed | 3 / 384 | 2246.551 | 2221.414–2277.939 | 0.478 TFLOP/s |
-| `gemm_trace_m32_n4096_k4096` | wide_k | resident | 2 passed | 6.75e-05 | passed | 3 / 384 | 1532.146 | 1524.116–1544.975 | 0.701 TFLOP/s |
-| `gemm_trace_m64_n4096_k4096` | default | resident | 2 passed | 7.17e-05 | passed | 4 / 512 | 4446.020 | 4386.321–4489.424 | 0.483 TFLOP/s |
-| `gemm_trace_m64_n4096_k4096` | wide_k | resident | 2 passed | 7.17e-05 | infrastructure_error, passed | 3 / 384 | 2990.398 | 2980.530–3005.281 | 0.718 TFLOP/s |
-| `gemm_trace_m128_n4096_k4096` | default | complete | 2 passed | 5.04e-05 | passed | 1 / 14 | 152758.859 | 148827.194–156830.069 | 0.0281 TFLOP/s |
-| `gemm_trace_m256_n4096_k4096` | default | complete | 2 passed | 5.07e-05 | passed | 1 / 14 | 314082.773 | 308539.878–314785.619 | 0.0273 TFLOP/s |
-| `gemm_trace_m1_n4096_k14336` | default | complete | 2 passed | 6.29e-05 | passed | 1 / 14 | 194414.812 | 193365.651–196268.515 | 0.000604 TFLOP/s |
-| `gemm_trace_m7_n4096_k14336` | default | complete | 2 passed | 1.09e-04 | passed | 1 / 14 | 196518.486 | 195208.191–198034.039 | 0.00418 TFLOP/s |
-| `gemm_trace_m32_n4096_k14336` | default | complete | 2 passed | 8.88e-05 | passed | 1 / 14 | 194501.033 | 193648.076–196589.045 | 0.0193 TFLOP/s |
-| `gemm_trace_m64_n4096_k14336` | default | complete | 2 passed | 7.72e-05 | 计划外 | — | — | — | — |
-| `gemm_trace_m1_n256_k7168` | default | resident | 2 passed | 0.00e+00 | passed | 1 / 128 | 290.715 | 288.293–295.467 | 0.0126 TFLOP/s |
-| `gemm_trace_m16_n256_k7168` | default | resident | 2 passed | 3.02e-05 | passed | 1 / 128 | 293.908 | 291.766–299.841 | 0.2 TFLOP/s |
-| `gemm_trace_m32_n256_k7168` | default | resident | 2 passed | 9.63e-05 | passed | 1 / 128 | 292.688 | 290.143–297.868 | 0.401 TFLOP/s |
-| `gemm_trace_m80_n256_k7168` | default | resident | 2 passed | 6.16e-05 | 计划外 | — | — | — | — |
-| `gemm_trace_m901_n256_k7168` | default | complete | 2 passed | 6.93e-05 | 计划外 | — | — | — | — |
-| `rms_capacity_lo` | default | resident | 2 passed | 1.37e-07 | infrastructure_error, passed | 1 / 128 | 1940.258 | 1911.750–1974.527 | — |
-| `rms_capacity_hi` | default | resident | 2 passed | 9.11e-08 | passed | 1 / 128 | 1852.035 | 1797.787–1900.451 | — |
-| `rms_decode_tail` | default | resident | 2 passed | 1.15e-05 | passed | 1 / 128 | 631.863 | 612.818–650.498 | — |
-| `rms_stream` | default | complete | 2 passed | 2.46e-05 | passed | 1 / 14 | 512624.682 | 510736.953–515487.142 | — |
-| `rmsnorm_trace_m1_d4096` | default | resident | 2 passed | 0.00e+00 | passed | 1 / 128 | 142.216 | 139.321–146.594 | — |
-| `rmsnorm_trace_m7_d4096` | default | resident | 2 passed | 7.61e-05 | passed | 1 / 128 | 595.878 | 574.505–617.796 | — |
-| `rmsnorm_trace_m16_d4096` | default | resident | 2 passed | 0.00e+00 | 计划外 | — | — | — | — |
-| `rmsnorm_trace_m34_d4096` | default | resident | 2 passed | 0.00e+00 | passed | 1 / 128 | 2590.061 | 2544.615–2631.930 | — |
-| `rmsnorm_trace_m64_d4096` | default | resident | 2 passed | 2.31e-05 | passed | 1 / 128 | 4691.577 | 4653.736–4733.056 | — |
-| `rmsnorm_trace_m170_d4096` | default | complete | 2 passed | 2.27e-05 | passed | 1 / 14 | 119642.682 | 118246.067–123157.312 | — |
-| `rmsnorm_trace_m1_d7168` | default | resident | 2 passed | 2.29e-05 | passed | 1 / 128 | 189.045 | 184.987–192.682 | — |
-| `rmsnorm_trace_m7_d7168` | default | resident | 2 passed | 0.00e+00 | passed | 1 / 128 | 946.901 | 941.301–955.226 | — |
-| `rmsnorm_trace_m18_d7168` | default | resident | 2 passed | 3.82e-05 | 计划外 | — | — | — | — |
-| `rmsnorm_trace_m32_d7168` | default | resident | 2 passed | 2.32e-05 | passed | 1 / 128 | 4141.914 | 4063.227–4226.252 | — |
-| `rmsnorm_trace_m64_d7168` | default | resident | 2 passed | 3.87e-05 | passed | 1 / 128 | 8203.965 | 8086.729–8289.478 | — |
-| `rmsnorm_trace_m539_d7168` | default | complete | 2 passed | 3.23e-05 | 计划外 | — | — | — | — |
-| `ffn_small` | default | complete | 2 passed | 9.69e-05 | passed | 1 / 14 | 228696.340 | 221741.277–230305.934 | — |
-| `ffn_prefill` | default | complete | 2 passed | 4.70e-04 | 计划外 | — | — | — | — |
-| `ffn_decode` | default | complete | 2 passed | 3.78e-04 | passed | 1 / 14 | 624867.695 | 603620.010–665189.705 | — |
-| `ffn_tail` | default | complete | 2 passed | 1.03e-04 | 计划外 | — | — | — | — |
-| `ffn_tokens_1` | default | complete | 2 passed | 1.30e-04 | passed | 1 / 14 | 226657.578 | 222253.297–227554.548 | — |
-| `ffn_tokens_32` | default | complete | 2 passed | 1.11e-04 | 计划外 | — | — | — | — |
-| `ffn_tokens_64` | default | complete | 2 passed | 1.08e-04 | passed | 1 / 14 | 294968.132 | 291758.579–296842.818 | — |
-| `prefill_square` | default | complete | 2 passed | 7.87e-06 | passed | 1 / 14 | 632897.975 | 630627.365–636037.845 | — |
-| `prefill_prefix` | default | complete | 2 passed | 6.29e-05 | passed | 1 / 14 | 1472040.122 | 1444434.434–1488617.923 | — |
-| `prefill_tail` | default | complete | 2 passed | 1.41e-05 | passed | 1 / 14 | 805601.142 | 795495.254–808359.461 | — |
-| `prefill_noncausal` | default | complete | 2 passed | 2.66e-05 | 计划外 | — | — | — | — |
-| `gqa_trace_single_1` | default | complete | 2 passed | 0.00e+00 | 计划外 | — | — | — | — |
-| `gqa_trace_single_7` | default | complete | 2 passed | 3.82e-05 | passed | 1 / 14 | 166864.967 | 161943.365–168201.157 | — |
-| `gqa_trace_single_18` | default | complete | 2 passed | 2.32e-05 | 计划外 | — | — | — | — |
-| `gqa_trace_single_35` | default | complete | 2 passed | 2.21e-05 | passed | 1 / 14 | 229765.902 | 222647.154–232530.289 | — |
-| `gqa_trace_single_71` | default | complete | 2 passed | 2.17e-05 | passed | 1 / 14 | 298338.039 | 292253.399–298707.383 | — |
-| `gqa_heads_kv4` | default | complete | 2 passed | 4.82e-05 | passed | 1 / 14 | 389202.027 | 387567.198–391204.555 | — |
-| `gqa_heads_kv8` | default | complete | 2 passed | 3.85e-05 | 计划外 | — | — | — | — |
-| `gqa_heads_kv16` | default | complete | 2 passed | 3.23e-05 | 计划外 | — | — | — | — |
-| `gqa_heads_kv32` | default | complete | 2 passed | 4.02e-05 | passed | 1 / 14 | 390907.108 | 383991.192–400295.584 | — |
-| `decode_short` | default | complete | 2 passed | 2.49e-05 | passed | 1 / 14 | 281090.834 | 275016.212–284823.166 | — |
-| `decode_ragged` | default | complete | 2 passed | 1.62e-06 | passed | 1 / 14 | 802394.802 | 795352.906–808507.922 | — |
-| `decode_long` | default | complete | 2 passed | 2.02e-05 | passed | 1 / 14 | 429326.184 | 417525.665–439441.480 | — |
-| `decode_mixed_batch` | default | complete | 2 passed | 6.22e-06 | 计划外 | — | — | — | — |
-| `decode_p16_l127_scrambled` | default | complete | 2 passed | 1.07e-05 | passed | 1 / 14 | 281479.693 | 271767.694–282815.355 | — |
-| `decode_p16_l512_ordered` | default | complete | 2 passed | 4.42e-05 | passed | 1 / 14 | 287280.272 | 273534.282–343576.171 | — |
-| `decode_p16_l512_scrambled` | default | complete | 2 passed | 8.33e-08 | passed | 1 / 14 | 281793.319 | 280664.067–286535.470 | — |
-| `decode_p16_l2048_scrambled` | default | complete | 2 passed | 6.80e-07 | 计划外 | — | — | — | — |
-| `decode_p64_l512_ordered` | default | complete | 2 passed | 4.16e-08 | passed | 1 / 14 | 280903.699 | 278162.173–282190.631 | — |
-| `decode_p64_l512_scrambled` | default | complete | 2 passed | 2.61e-06 | passed | 1 / 14 | 282452.546 | 272363.666–284674.473 | — |
-| `decode_p64_l2048_scrambled` | default | complete | 2 passed | 1.29e-06 | 计划外 | — | — | — | — |
-| `decode_trace_batch8_0` | default | complete | 2 passed | 4.29e-05 | 计划外 | — | — | — | — |
-| `decode_trace_batch8_1` | default | complete | 2 passed | 5.43e-05 | 计划外 | — | — | — | — |
-| `decode_trace_batch8_2` | default | complete | 2 passed | 6.32e-05 | 计划外 | — | — | — | — |
-| `gdn_prefill` | default | complete | 2 passed | 1.52e-07 | 计划外 | — | — | — | — |
-| `gdn_decode` | default | complete | 2 passed | 1.55e-05 | passed | 1 / 14 | 325188.337 | 322516.609–327170.563 | — |
-| `gdn_partial_chunk` | default | complete | 2 passed | 3.70e-05 | 计划外 | — | — | — | — |
-| `gdn_wider_state` | default | complete | 2 passed | 2.31e-07 | passed | 1 / 14 | 1379136.095 | 1371309.982–1390408.809 | — |
-| `gdn_trace_decode_b1` | default | complete | 2 passed | 1.74e-08 | passed | 1 / 14 | 59926.171 | 59205.056–60502.344 | — |
-| `gdn_trace_decode_b4` | default | complete | 2 passed | 6.70e-05 | passed | 1 / 14 | 81059.924 | 79851.809–82385.810 | — |
-| `gdn_trace_decode_b8` | default | complete | 2 passed | 5.43e-06 | 计划外 | — | — | — | — |
-| `gdn_trace_decode_b16` | default | complete | 2 passed | 2.69e-07 | 计划外 | — | — | — | — |
-| `gdn_trace_prefill_t6` | default | complete | 2 passed | 1.50e-04 | 计划外 | — | — | — | — |
-| `gdn_trace_prefill_t16` | default | complete | 2 passed | 6.68e-05 | passed | 1 / 14 | 315110.574 | 312257.923–315951.618 | — |
-| `gdn_trace_prefill_t49` | default | complete | 2 passed | 1.78e-05 | passed | 1 / 14 | 1153182.788 | 1148670.681–1158366.105 | — |
-| `gdn_trace_prefill_t134` | default | complete | 2 passed | 2.52e-05 | 计划外 | — | — | — | — |
-| `moe_balanced` | default | complete | 2 passed | 1.14e-04 | passed | 1 / 14 | 321587.826 | 319875.823–324294.266 | — |
-| `moe_decode` | default | complete | 2 passed | 1.49e-04 | passed | 1 / 14 | 1204303.081 | 1198565.215–1251739.393 | — |
-| `moe_hot_experts` | default | complete | 2 passed | 3.48e-04 | 计划外 | — | — | — | — |
-| `moe_full_expert_count` | default | complete | 2 passed | 1.47e-04 | 计划外 | — | — | — | — |
-| `moe_t16_balanced` | default | complete | 2 passed | 4.64e-04 | passed | 1 / 14 | 251984.786 | 243318.086–254365.180 | — |
-| `moe_t16_hot` | default | complete | 2 passed | 3.75e-04 | passed | 1 / 14 | 452348.851 | 436862.171–455019.660 | — |
-| `moe_t64_balanced` | default | complete | 2 passed | 2.74e-04 | 计划外 | — | — | — | — |
-| `moe_t64_hot` | default | complete | 2 passed | 2.14e-04 | 计划外 | — | — | — | — |
-| `w4_decode` | default | complete | 2 passed | 2.59e-05 | infrastructure_error, passed | 1 / 14 | 172133.634 | 170184.596–175603.856 | — |
-| `w4_prefill` | default | complete | 2 passed | 2.78e-05 | passed | 1 / 14 | 170612.826 | 169374.444–172519.951 | — |
-| `w4_group_tail` | default | resident | 2 passed | 2.35e-05 | passed | 1 / 128 | 16771.925 | 16760.127–16784.555 | — |
-| `w4_small_group` | default | complete | 2 passed | 2.42e-05 | 计划外 | — | — | — | — |
-| `w4_m1_n1024_k4096_g64` | default | resident | 2 passed | 3.44e-05 | passed | 1 / 128 | 16650.513 | 16636.477–16660.988 | — |
-| `w4_m1_n1024_k4096_g128` | default | resident | 2 passed | 1.52e-05 | passed | 1 / 128 | 15774.202 | 15761.060–15783.803 | — |
-| `w4_m16_n1024_k4096_g128` | default | resident | 2 passed | 2.83e-05 | passed | 1 / 128 | 15757.913 | 15746.245–15768.830 | — |
-| `w4_m64_n1024_k4096_g128` | default | resident | 2 passed | 2.29e-05 | 计划外 | — | — | — | — |
-| `conv_stem` | default | complete | 2 passed | 1.10e-05 | passed | 1 / 14 | 60149.681 | 59511.866–61389.760 | — |
-| `conv_residual` | default | complete | 2 passed | 3.49e-05 | passed | 1 / 14 | 58722.223 | 57524.511–60657.988 | — |
-| `conv_batch` | default | complete | 2 passed | 2.94e-05 | 计划外 | — | — | — | — |
-| `conv_group_tail` | default | complete | 2 passed | 1.27e-05 | passed | 1 / 14 | 121367.133 | 119020.500–122808.358 | — |
-| `conv_deepbench_0` | default | complete | 2 passed | 7.41e-06 | passed | 1 / 14 | 53327.295 | 53043.226–53846.680 | — |
-| `conv_deepbench_1` | default | complete | 2 passed | 1.09e-05 | passed | 1 / 14 | 53565.100 | 52989.462–54167.828 | — |
-| `conv_deepbench_2` | default | complete | 2 passed | 2.45e-05 | passed | 1 / 14 | 54974.601 | 54624.800–55439.314 | — |
-| `conv_deepbench_3` | default | complete | 2 passed | 1.28e-05 | passed | 1 / 14 | 54083.161 | 53720.752–54229.345 | — |
-| `conv_deepbench_4` | default | complete | 2 passed | 2.40e-05 | infrastructure_error, passed | 1 / 14 | 56569.490 | 56242.095–57110.940 | — |
-| `mla_short` | default | complete | 2 passed | 6.35e-05 | passed | 1 / 14 | 166438.583 | 162881.971–169289.439 | — |
-| `mla_ragged` | default | complete | 2 passed | 2.33e-05 | passed | 1 / 14 | 509422.549 | 506866.161–511754.015 | — |
-| `mla_long` | default | complete | 2 passed | 7.69e-05 | 计划外 | — | — | — | — |
-| `mla_trace_l8` | default | complete | 2 passed | 6.19e-05 | 计划外 | — | — | — | — |
-| `mla_trace_l108` | default | complete | 2 passed | 8.77e-07 | passed | 1 / 14 | 164254.869 | 160113.454–165571.329 | — |
-| `mla_trace_l508` | default | complete | 2 passed | 6.05e-05 | passed | 1 / 14 | 166860.802 | 161366.019–168033.763 | — |
-| `mla_trace_l1008` | default | complete | 2 passed | 3.95e-05 | passed | 1 / 14 | 168283.032 | 164269.222–171323.868 | — |
-| `mla_trace_l2708` | default | complete | 2 passed | 3.17e-05 | 计划外 | — | — | — | — |
-| `csa_full` | default | complete | 2 passed | 6.63e-05 | passed | 1 / 14 | 219950.369 | 216578.073–221941.484 | — |
-| `csa_reindex` | default | complete | 2 passed | 1.37e-04 | passed | 1 / 14 | 219406.672 | 212659.786–221695.553 | — |
-| `csa_reuse` | default | complete | 2 passed | 3.58e-05 | passed | 1 / 14 | 164427.636 | 160514.433–166831.843 | — |
-| `csa_c512_full` | default | complete | 2 passed | 1.04e-08 | passed | 1 / 14 | 221641.625 | 215518.865–223034.235 | — |
-| `csa_c512_reindex` | default | complete | 2 passed | 2.79e-06 | passed | 1 / 14 | 220577.344 | 213732.136–221958.420 | — |
-| `csa_c512_reuse` | default | complete | 2 passed | 5.43e-06 | passed | 1 / 14 | 164908.334 | 160403.948–165971.092 | — |
-| `csa_c4096_full` | default | complete | 2 passed | 2.26e-05 | 计划外 | — | — | — | — |
-| `csa_c4096_reindex` | default | complete | 2 passed | 1.36e-06 | 计划外 | — | — | — | — |
-| `csa_c4096_reuse` | default | complete | 2 passed | 4.39e-05 | 计划外 | — | — | — | — |
-| `msa_boundary` | default | complete | 2 passed | 5.67e-05 | passed | 1 / 14 | 2967761.593 | 2959808.513–3006823.850 | — |
-| `msa_long` | default | complete | 2 passed | 5.06e-05 | 计划外 | — | — | — | — |
-| `msa_small_blocks` | default | complete | 2 passed | 4.92e-05 | 计划外 | — | — | — | — |
-| `msa_q64_k2048_s64_top8` | default | complete | 2 passed | 3.20e-05 | passed | 1 / 14 | 1409944.065 | 1397846.985–1424633.345 | — |
-| `msa_q64_k2048_s128_top8` | default | complete | 2 passed | 3.51e-05 | passed | 1 / 14 | 1448292.871 | 1432594.511–1476592.477 | — |
-| `msa_q129_k2049_s128_top8` | default | complete | 2 passed | 5.11e-05 | 计划外 | — | — | — | — |
-| `msa_q63_k2048_s128_top16` | default | complete | 2 passed | 4.37e-05 | passed | 1 / 14 | 1516297.210 | 1505140.101–1535659.703 | — |
-| `mhc_decode` | default | complete | 2 passed | 0.00e+00 | passed | 1 / 14 | 54295.276 | 53751.672–54848.947 | — |
-| `mhc_batch` | default | complete | 2 passed | 2.40e-05 | passed | 1 / 14 | 234873.051 | 229918.772–238451.101 | — |
-| `mhc_tail` | default | complete | 2 passed | 1.34e-05 | 计划外 | — | — | — | — |
-| `mhc_t8` | default | complete | 2 passed | 1.35e-05 | passed | 1 / 14 | 60285.481 | 59604.284–60927.563 | — |
-| `mhc_t32` | default | complete | 2 passed | 3.41e-05 | passed | 1 / 14 | 142427.243 | 139943.956–148125.672 | — |
-| `mhc_t128` | default | complete | 2 passed | 2.39e-05 | 计划外 | — | — | — | — |
-| `add_rmsnorm_trace_m1_d4096` | default | resident | 2 passed | 0.00e+00 | passed | 1 / 128 | 158.935 | 155.847–162.789 | — |
-| `add_rmsnorm_trace_m7_d4096` | default | resident | 2 passed | 1.14e-05 | passed | 1 / 128 | 752.848 | 745.757–764.132 | — |
-| `add_rmsnorm_trace_m16_d4096` | default | resident | 2 passed | 3.78e-06 | 计划外 | — | — | — | — |
-| `add_rmsnorm_trace_m34_d4096` | default | resident | 2 passed | 2.22e-05 | passed | 1 / 128 | 3715.963 | 3554.926–3874.105 | — |
-| `add_rmsnorm_trace_m64_d4096` | default | resident | 2 passed | 1.69e-05 | passed | 1 / 128 | 6749.232 | 6629.062–6869.147 | — |
-| `add_rmsnorm_trace_m170_d4096` | default | complete | 2 passed | 1.72e-05 | passed | 1 / 14 | 126722.883 | 123312.231–127951.248 | — |
-| `add_rmsnorm_trace_m1_d7168` | default | resident | 2 passed | 9.13e-05 | passed | 1 / 128 | 248.303 | 240.483–256.273 | — |
-| `add_rmsnorm_trace_m7_d7168` | default | resident | 2 passed | 6.96e-05 | passed | 1 / 128 | 1345.869 | 1330.573–1360.207 | — |
-| `add_rmsnorm_trace_m18_d7168` | default | resident | 2 passed | 3.05e-05 | 计划外 | — | — | — | — |
-| `add_rmsnorm_trace_m32_d7168` | default | resident | 2 passed | 1.85e-05 | passed | 1 / 128 | 6147.079 | 5829.474–6450.949 | — |
-| `add_rmsnorm_trace_m64_d7168` | default | resident | 2 passed | 1.87e-05 | infrastructure_error, passed | 1 / 128 | 12370.150 | 11679.322–12776.599 | — |
-| `add_rmsnorm_trace_m539_d7168` | default | complete | 2 passed | 2.72e-05 | 计划外 | — | — | — | — |
-| `gather_m128_d128_ordered` | default | resident | 2 passed | — | passed | 1 / 128 | 63.970 | 61.886–66.585 | 0.512 GB/s |
-| `gather_m128_d128_scrambled` | default | resident | 2 passed | — | passed | 1 / 128 | 63.217 | 61.333–67.365 | 0.518 GB/s |
-| `gather_m128_d128_hot` | default | resident | 2 passed | — | infrastructure_error, passed | 1 / 128 | 63.833 | 61.233–70.961 | 0.513 GB/s |
-| `gather_m2048_d128_ordered` | default | resident | 2 passed | — | passed | 1 / 128 | 135.159 | 132.614–139.507 | 3.88 GB/s |
-| `gather_m2048_d128_scrambled` | default | resident | 2 passed | — | passed | 1 / 128 | 134.325 | 132.084–137.684 | 3.9 GB/s |
-| `gather_m2048_d128_hot` | default | resident | 2 passed | — | passed | 1 / 128 | 135.841 | 133.516–138.255 | 3.86 GB/s |
-| `gather_m128_d1024_ordered` | default | resident | 2 passed | — | passed | 1 / 128 | 62.445 | 60.712–65.591 | 4.2 GB/s |
-| `gather_m128_d1024_scrambled` | default | resident | 2 passed | — | passed | 1 / 128 | 63.074 | 61.814–66.042 | 4.16 GB/s |
-| `gather_m128_d1024_hot` | default | resident | 2 passed | — | passed | 1 / 128 | 68.096 | 66.513–71.002 | 3.85 GB/s |
-| `gather_m2048_d1024_ordered` | default | resident | 2 passed | — | passed | 1 / 128 | 150.315 | 147.752–154.866 | 27.9 GB/s |
-| `gather_m2048_d1024_scrambled` | default | resident | 2 passed | — | passed | 1 / 128 | 151.500 | 149.266–157.271 | 27.7 GB/s |
-| `gather_m2048_d1024_hot` | default | resident | 2 passed | — | passed | 1 / 128 | 156.018 | 153.784–161.027 | 26.9 GB/s |
+[形状、精度与来源](WORKLOADS.md#gemm)
+
+![GEMM 实板时延](evidence/latency/gemm.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 | 逻辑工作率（TFLOP/s） |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: |
+| `gemm_throughput` | 基线 | 完整调用 | 首轮 | 313.428 | 309.682–315.084 | 1 / 14 | 通过 | 0.0274 |
+| `gemm_tail` | 基线 | 完整调用 | 首轮 | 162.850 | 161.299–168.703 | 1 / 14 | 通过 | 0.00681 |
+| `gemm_prefill` | 基线 | 完整调用 | 首轮 | 1253.307 | 1250.058–1301.660 | 1 / 14 | 通过 | 0.0274 |
+| `gemm_trace_m1_n4096_k4096` | 基线 | 驻留同步 | 首轮 | 2.262 | 2.231–2.297 | 3 / 384 | 通过 | 0.0148 |
+| `gemm_trace_m1_n4096_k4096` | K256 | 驻留同步 | 首轮 | 1.525 | 1.520–1.567 | 3 / 384 | 通过 | 0.022 |
+| `gemm_trace_m2_n4096_k4096` | 基线 | 驻留同步 | 补测 | 2.272 | 2.243–2.285 | 1 / 128 | 通过 | 0.0295 |
+| `gemm_trace_m7_n4096_k4096` | 基线 | 驻留同步 | 首轮 | 2.251 | 2.221–2.278 | 3 / 384 | 通过 | 0.104 |
+| `gemm_trace_m7_n4096_k4096` | K256 | 驻留同步 | 首轮 | 1.524 | 1.519–1.538 | 3 / 384 | 通过 | 0.154 |
+| `gemm_trace_m16_n4096_k4096` | 基线 | 驻留同步 | 首轮 | 2.254 | 2.220–2.279 | 1 / 128 | 通过 | 0.238 |
+| `gemm_trace_m32_n4096_k4096` | 基线 | 驻留同步 | 首轮 | 2.247 | 2.221–2.278 | 3 / 384 | 通过 | 0.478 |
+| `gemm_trace_m32_n4096_k4096` | K256 | 驻留同步 | 首轮 | 1.532 | 1.524–1.545 | 3 / 384 | 通过 | 0.701 |
+| `gemm_trace_m64_n4096_k4096` | 基线 | 驻留同步 | 首轮 | 4.446 | 4.386–4.489 | 4 / 512 | 通过 | 0.483 |
+| `gemm_trace_m64_n4096_k4096` | K256 | 驻留同步 | 首轮 | 2.990 | 2.981–3.005 | 3 / 384 | 通过、设备环境中断 | 0.718 |
+| `gemm_trace_m128_n4096_k4096` | 基线 | 完整调用 | 首轮 | 152.759 | 148.827–156.830 | 1 / 14 | 通过 | 0.0281 |
+| `gemm_trace_m256_n4096_k4096` | 基线 | 完整调用 | 首轮 | 314.083 | 308.540–314.786 | 1 / 14 | 通过 | 0.0273 |
+| `gemm_trace_m1_n4096_k14336` | 基线 | 完整调用 | 首轮 | 194.415 | 193.366–196.269 | 1 / 14 | 通过 | 0.000604 |
+| `gemm_trace_m7_n4096_k14336` | 基线 | 完整调用 | 首轮 | 196.518 | 195.208–198.034 | 1 / 14 | 通过 | 0.00418 |
+| `gemm_trace_m32_n4096_k14336` | 基线 | 完整调用 | 首轮 | 194.501 | 193.648–196.589 | 1 / 14 | 通过 | 0.0193 |
+| `gemm_trace_m64_n4096_k14336` | 基线 | 完整调用 | 补测 | 391.604 | 387.870–417.804 | 1 / 14 | 通过 | 0.0192 |
+| `gemm_trace_m1_n256_k7168` | 基线 | 驻留同步 | 首轮 | 0.291 | 0.288–0.295 | 1 / 128 | 通过 | 0.0126 |
+| `gemm_trace_m16_n256_k7168` | 基线 | 驻留同步 | 首轮 | 0.294 | 0.292–0.300 | 1 / 128 | 通过 | 0.2 |
+| `gemm_trace_m32_n256_k7168` | 基线 | 驻留同步 | 首轮 | 0.293 | 0.290–0.298 | 1 / 128 | 通过 | 0.401 |
+| `gemm_trace_m80_n256_k7168` | 基线 | 驻留同步 | 补测 | 0.739 | 0.736–0.744 | 1 / 128 | 通过 | 0.397 |
+| `gemm_trace_m901_n256_k7168` | 基线 | 完整调用 | 补测 | 119.996 | 118.977–123.448 | 1 / 14 | 通过 | 0.0276 |
+
+## rmsnorm
+
+[形状、精度与来源](WORKLOADS.md#rmsnorm)
+
+![RMSNorm 实板时延](evidence/latency/rmsnorm.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `rms_capacity_lo` | 基线 | 驻留同步 | 首轮 | 1.940 | 1.912–1.975 | 1 / 128 | 通过、设备环境中断 |
+| `rms_capacity_hi` | 基线 | 驻留同步 | 首轮 | 1.852 | 1.798–1.900 | 1 / 128 | 通过 |
+| `rms_decode_tail` | 基线 | 驻留同步 | 首轮 | 0.632 | 0.613–0.650 | 1 / 128 | 通过 |
+| `rms_stream` | 基线 | 完整调用 | 首轮 | 512.625 | 510.737–515.487 | 1 / 14 | 通过 |
+| `rmsnorm_trace_m1_d4096` | 基线 | 驻留同步 | 首轮 | 0.142 | 0.139–0.147 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m7_d4096` | 基线 | 驻留同步 | 首轮 | 0.596 | 0.575–0.618 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m16_d4096` | 基线 | 驻留同步 | 补测 | 1.206 | 1.187–1.229 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m34_d4096` | 基线 | 驻留同步 | 首轮 | 2.590 | 2.545–2.632 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m64_d4096` | 基线 | 驻留同步 | 首轮 | 4.692 | 4.654–4.733 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m170_d4096` | 基线 | 完整调用 | 首轮 | 119.643 | 118.246–123.157 | 1 / 14 | 通过 |
+| `rmsnorm_trace_m1_d7168` | 基线 | 驻留同步 | 首轮 | 0.189 | 0.185–0.193 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m7_d7168` | 基线 | 驻留同步 | 首轮 | 0.947 | 0.941–0.955 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m18_d7168` | 基线 | 驻留同步 | 补测 | 2.350 | 2.323–2.378 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m32_d7168` | 基线 | 驻留同步 | 首轮 | 4.142 | 4.063–4.226 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m64_d7168` | 基线 | 驻留同步 | 首轮 | 8.204 | 8.087–8.289 | 1 / 128 | 通过 |
+| `rmsnorm_trace_m539_d7168` | 基线 | 完整调用 | 补测 | 505.559 | 504.283–508.591 | 1 / 14 | 通过 |
+
+## ffn
+
+[形状、精度与来源](WORKLOADS.md#ffn)
+
+![SwiGLU FFN 实板时延](evidence/latency/ffn.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `ffn_small` | 基线 | 完整调用 | 首轮 | 228.696 | 221.741–230.306 | 1 / 14 | 通过 |
+| `ffn_prefill` | 基线 | 完整调用 | 补测 | 3115.914 | 3067.565–3185.587 | 1 / 14 | 通过 |
+| `ffn_decode` | 基线 | 完整调用 | 首轮 | 624.868 | 603.620–665.190 | 1 / 14 | 通过 |
+| `ffn_tail` | 基线 | 完整调用 | 补测 | 295.536 | 292.323–297.724 | 1 / 14 | 通过 |
+| `ffn_tokens_1` | 基线 | 完整调用 | 首轮 | 226.658 | 222.253–227.555 | 1 / 14 | 通过 |
+| `ffn_tokens_32` | 基线 | 完整调用 | 补测 | 230.012 | 222.163–231.548 | 1 / 14 | 通过 |
+| `ffn_tokens_64` | 基线 | 完整调用 | 首轮 | 294.968 | 291.759–296.843 | 1 / 14 | 通过 |
+
+## gqa_prefill
+
+[形状、精度与来源](WORKLOADS.md#gqa_prefill)
+
+![GQA prefill 实板时延](evidence/latency/gqa_prefill.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `prefill_square` | 基线 | 完整调用 | 首轮 | 632.898 | 630.627–636.038 | 1 / 14 | 通过 |
+| `prefill_prefix` | 基线 | 完整调用 | 首轮 | 1472.040 | 1444.434–1488.618 | 1 / 14 | 通过 |
+| `prefill_tail` | 基线 | 完整调用 | 首轮 | 805.601 | 795.495–808.359 | 1 / 14 | 通过 |
+| `prefill_noncausal` | 基线 | 完整调用 | 补测 | 426.003 | 423.811–428.843 | 1 / 14 | 通过 |
+| `gqa_trace_single_1` | 基线 | 完整调用 | 补测 | 164.155 | 158.874–166.090 | 1 / 14 | 通过 |
+| `gqa_trace_single_7` | 基线 | 完整调用 | 首轮 | 166.865 | 161.943–168.201 | 1 / 14 | 通过 |
+| `gqa_trace_single_18` | 基线 | 完整调用 | 补测 | 167.203 | 163.206–168.491 | 1 / 14 | 通过 |
+| `gqa_trace_single_35` | 基线 | 完整调用 | 首轮 | 229.766 | 222.647–232.530 | 1 / 14 | 通过 |
+| `gqa_trace_single_71` | 基线 | 完整调用 | 首轮 | 298.338 | 292.253–298.707 | 1 / 14 | 通过 |
+| `gqa_heads_kv4` | 基线 | 完整调用 | 首轮 | 389.202 | 387.567–391.205 | 1 / 14 | 通过 |
+| `gqa_heads_kv8` | 基线 | 完整调用 | 补测 | 386.825 | 382.852–388.648 | 1 / 14 | 通过 |
+| `gqa_heads_kv16` | 基线 | 完整调用 | 补测 | 388.082 | 386.258–390.499 | 1 / 14 | 通过 |
+| `gqa_heads_kv32` | 基线 | 完整调用 | 首轮 | 390.907 | 383.991–400.296 | 1 / 14 | 通过 |
+
+## paged_decode
+
+[形状、精度与来源](WORKLOADS.md#paged_decode)
+
+![Paged GQA decode 实板时延](evidence/latency/paged_decode.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `decode_short` | 基线 | 完整调用 | 首轮 | 281.091 | 275.016–284.823 | 1 / 14 | 通过 |
+| `decode_ragged` | 基线 | 完整调用 | 首轮 | 802.395 | 795.353–808.508 | 1 / 14 | 通过 |
+| `decode_long` | 基线 | 完整调用 | 首轮 | 429.326 | 417.526–439.441 | 1 / 14 | 通过 |
+| `decode_mixed_batch` | 基线 | 完整调用 | 补测 | 1503.051 | 1494.749–1512.696 | 1 / 14 | 通过 |
+| `decode_p16_l127_scrambled` | 基线 | 完整调用 | 首轮 | 281.480 | 271.768–282.815 | 1 / 14 | 通过 |
+| `decode_p16_l512_ordered` | 基线 | 完整调用 | 首轮 | 287.280 | 273.534–343.576 | 1 / 14 | 通过 |
+| `decode_p16_l512_scrambled` | 基线 | 完整调用 | 首轮 | 281.793 | 280.664–286.535 | 1 / 14 | 通过 |
+| `decode_p16_l2048_scrambled` | 基线 | 完整调用 | 补测 | 295.790 | 288.154–297.802 | 1 / 14 | 通过 |
+| `decode_p64_l512_ordered` | 基线 | 完整调用 | 首轮 | 280.904 | 278.162–282.191 | 1 / 14 | 通过 |
+| `decode_p64_l512_scrambled` | 基线 | 完整调用 | 首轮 | 282.453 | 272.364–284.674 | 1 / 14 | 通过 |
+| `decode_p64_l2048_scrambled` | 基线 | 完整调用 | 补测 | 294.913 | 285.595–298.548 | 1 / 14 | 通过 |
+| `decode_trace_batch8_0` | 基线 | 完整调用 | 补测 | 2212.522 | 2036.978–2277.737 | 1 / 14 | 通过、设备环境中断 |
+| `decode_trace_batch8_1` | 基线 | 完整调用 | 补测 | 2122.911 | 1952.047–2168.760 | 1 / 14 | 通过 |
+| `decode_trace_batch8_2` | 基线 | 完整调用 | 补测 | 2182.745 | 1979.365–2227.082 | 1 / 14 | 通过 |
+
+## gdn
+
+[形状、精度与来源](WORKLOADS.md#gdn)
+
+![GDN 实板时延](evidence/latency/gdn.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `gdn_prefill` | 基线 | 完整调用 | 补测 | 9873.205 | 9827.437–9933.151 | 1 / 14 | 通过 |
+| `gdn_decode` | 基线 | 完整调用 | 首轮 | 325.188 | 322.517–327.171 | 1 / 14 | 通过 |
+| `gdn_partial_chunk` | 基线 | 完整调用 | 补测 | 5070.134 | 5052.168–5090.170 | 1 / 14 | 通过 |
+| `gdn_wider_state` | 基线 | 完整调用 | 首轮 | 1379.136 | 1371.310–1390.409 | 1 / 14 | 通过 |
+| `gdn_trace_decode_b1` | 基线 | 完整调用 | 首轮 | 59.926 | 59.205–60.502 | 1 / 14 | 通过 |
+| `gdn_trace_decode_b4` | 基线 | 完整调用 | 首轮 | 81.060 | 79.852–82.386 | 1 / 14 | 通过 |
+| `gdn_trace_decode_b8` | 基线 | 完整调用 | 补测 | 160.221 | 157.892–160.891 | 1 / 14 | 通过 |
+| `gdn_trace_decode_b16` | 基线 | 完整调用 | 补测 | 319.837 | 317.625–322.192 | 1 / 14 | 通过 |
+| `gdn_trace_prefill_t6` | 基线 | 完整调用 | 补测 | 143.527 | 138.884–145.052 | 1 / 14 | 通过 |
+| `gdn_trace_prefill_t16` | 基线 | 完整调用 | 首轮 | 315.111 | 312.258–315.952 | 1 / 14 | 通过 |
+| `gdn_trace_prefill_t49` | 基线 | 完整调用 | 首轮 | 1153.183 | 1148.671–1158.366 | 1 / 14 | 通过 |
+| `gdn_trace_prefill_t134` | 基线 | 完整调用 | 补测 | 2672.574 | 2656.598–2689.952 | 1 / 14 | 通过 |
+
+## moe
+
+[形状、精度与来源](WORKLOADS.md#moe)
+
+![MoE 实板时延](evidence/latency/moe.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `moe_balanced` | 基线 | 完整调用 | 首轮 | 321.588 | 319.876–324.294 | 1 / 14 | 通过 |
+| `moe_decode` | 基线 | 完整调用 | 首轮 | 1204.303 | 1198.565–1251.739 | 1 / 14 | 通过 |
+| `moe_hot_experts` | 基线 | 完整调用 | 补测 | 700.150 | 688.401–718.520 | 1 / 14 | 通过 |
+| `moe_full_expert_count` | 基线 | 完整调用 | 补测 | 4856.975 | 4791.090–4900.485 | 1 / 14 | 通过 |
+| `moe_t16_balanced` | 基线 | 完整调用 | 首轮 | 251.985 | 243.318–254.365 | 1 / 14 | 通过 |
+| `moe_t16_hot` | 基线 | 完整调用 | 首轮 | 452.349 | 436.862–455.020 | 1 / 14 | 通过 |
+| `moe_t64_balanced` | 基线 | 完整调用 | 补测 | 256.958 | 248.501–261.170 | 1 / 14 | 通过 |
+| `moe_t64_hot` | 基线 | 完整调用 | 补测 | 457.920 | 453.872–462.241 | 1 / 14 | 通过 |
+
+## w4a16
+
+[形状、精度与来源](WORKLOADS.md#w4a16)
+
+![W4A16 实板时延](evidence/latency/w4a16.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `w4_decode` | 基线 | 完整调用 | 首轮 | 172.134 | 170.185–175.604 | 1 / 14 | 通过、设备环境中断 |
+| `w4_prefill` | 基线 | 完整调用 | 首轮 | 170.613 | 169.374–172.520 | 1 / 14 | 通过 |
+| `w4_group_tail` | 基线 | 驻留同步 | 首轮 | 16.772 | 16.760–16.785 | 1 / 128 | 通过 |
+| `w4_small_group` | 基线 | 完整调用 | 补测 | 576.882 | 574.674–578.998 | 1 / 14 | 通过、设备环境中断 |
+| `w4_m1_n1024_k4096_g64` | 基线 | 驻留同步 | 首轮 | 16.651 | 16.636–16.661 | 1 / 128 | 通过 |
+| `w4_m1_n1024_k4096_g128` | 基线 | 驻留同步 | 首轮 | 15.774 | 15.761–15.784 | 1 / 128 | 通过 |
+| `w4_m16_n1024_k4096_g128` | 基线 | 驻留同步 | 首轮 | 15.758 | 15.746–15.769 | 1 / 128 | 通过 |
+| `w4_m64_n1024_k4096_g128` | 基线 | 驻留同步 | 补测 | 31.443 | 31.432–31.451 | 1 / 128 | 通过 |
+
+## conv2d
+
+[形状、精度与来源](WORKLOADS.md#conv2d)
+
+![Conv2D 实板时延](evidence/latency/conv2d.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `conv_stem` | 基线 | 完整调用 | 首轮 | 60.150 | 59.512–61.390 | 1 / 14 | 通过 |
+| `conv_residual` | 基线 | 完整调用 | 首轮 | 58.722 | 57.525–60.658 | 1 / 14 | 通过 |
+| `conv_batch` | 基线 | 完整调用 | 补测 | 73.139 | 70.997–74.902 | 1 / 14 | 通过 |
+| `conv_group_tail` | 基线 | 完整调用 | 首轮 | 121.367 | 119.020–122.808 | 1 / 14 | 通过 |
+| `conv_deepbench_0` | 基线 | 完整调用 | 首轮 | 53.327 | 53.043–53.847 | 1 / 14 | 通过 |
+| `conv_deepbench_1` | 基线 | 完整调用 | 首轮 | 53.565 | 52.989–54.168 | 1 / 14 | 通过 |
+| `conv_deepbench_2` | 基线 | 完整调用 | 首轮 | 54.975 | 54.625–55.439 | 1 / 14 | 通过 |
+| `conv_deepbench_3` | 基线 | 完整调用 | 首轮 | 54.083 | 53.721–54.229 | 1 / 14 | 通过 |
+| `conv_deepbench_4` | 基线 | 完整调用 | 首轮 | 56.569 | 56.242–57.111 | 1 / 14 | 通过、设备环境中断 |
+
+## mla_decode
+
+[形状、精度与来源](WORKLOADS.md#mla_decode)
+
+![MLA decode 实板时延](evidence/latency/mla_decode.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `mla_short` | 基线 | 完整调用 | 首轮 | 166.439 | 162.882–169.289 | 1 / 14 | 通过 |
+| `mla_ragged` | 基线 | 完整调用 | 首轮 | 509.423 | 506.866–511.754 | 1 / 14 | 通过 |
+| `mla_long` | 基线 | 完整调用 | 补测 | 345.565 | 339.520–351.441 | 1 / 14 | 通过 |
+| `mla_trace_l8` | 基线 | 完整调用 | 补测 | 162.086 | 159.151–165.137 | 1 / 14 | 通过 |
+| `mla_trace_l108` | 基线 | 完整调用 | 首轮 | 164.255 | 160.113–165.571 | 1 / 14 | 通过 |
+| `mla_trace_l508` | 基线 | 完整调用 | 首轮 | 166.861 | 161.366–168.034 | 1 / 14 | 通过 |
+| `mla_trace_l1008` | 基线 | 完整调用 | 首轮 | 168.283 | 164.269–171.324 | 1 / 14 | 通过 |
+| `mla_trace_l2708` | 基线 | 完整调用 | 补测 | 171.172 | 167.340–172.674 | 1 / 14 | 通过 |
+
+## csa_decode
+
+[形状、精度与来源](WORKLOADS.md#csa_decode)
+
+![CSA-style decode 实板时延](evidence/latency/csa_decode.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `csa_full` | 基线 | 完整调用 | 首轮 | 219.950 | 216.578–221.941 | 1 / 14 | 通过 |
+| `csa_reindex` | 基线 | 完整调用 | 首轮 | 219.407 | 212.660–221.696 | 1 / 14 | 通过 |
+| `csa_reuse` | 基线 | 完整调用 | 首轮 | 164.428 | 160.514–166.832 | 1 / 14 | 通过 |
+| `csa_c512_full` | 基线 | 完整调用 | 首轮 | 221.642 | 215.519–223.034 | 1 / 14 | 通过 |
+| `csa_c512_reindex` | 基线 | 完整调用 | 首轮 | 220.577 | 213.732–221.958 | 1 / 14 | 通过 |
+| `csa_c512_reuse` | 基线 | 完整调用 | 首轮 | 164.908 | 160.404–165.971 | 1 / 14 | 通过 |
+| `csa_c4096_full` | 基线 | 完整调用 | 补测 | 217.890 | 211.965–219.801 | 1 / 14 | 通过 |
+| `csa_c4096_reindex` | 基线 | 完整调用 | 补测 | 216.587 | 211.027–218.629 | 1 / 14 | 通过 |
+| `csa_c4096_reuse` | 基线 | 完整调用 | 补测 | 161.240 | 157.311–163.915 | 1 / 14 | 通过 |
+
+## msa_prefill
+
+[形状、精度与来源](WORKLOADS.md#msa_prefill)
+
+![MSA-style prefill 实板时延](evidence/latency/msa_prefill.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `msa_boundary` | 基线 | 完整调用 | 首轮 | 2967.762 | 2959.809–3006.824 | 1 / 14 | 通过 |
+| `msa_long` | 基线 | 完整调用 | 补测 | 6402.373 | 6369.664–6436.726 | 1 / 14 | 通过、设备环境中断 |
+| `msa_small_blocks` | 基线 | 完整调用 | 补测 | 6153.777 | 6146.811–6162.712 | 1 / 14 | 通过、设备环境中断 |
+| `msa_q64_k2048_s64_top8` | 基线 | 完整调用 | 首轮 | 1409.944 | 1397.847–1424.633 | 1 / 14 | 通过 |
+| `msa_q64_k2048_s128_top8` | 基线 | 完整调用 | 首轮 | 1448.293 | 1432.595–1476.592 | 1 / 14 | 通过 |
+| `msa_q129_k2049_s128_top8` | 基线 | 完整调用 | 补测 | 3032.805 | 3010.707–3100.229 | 1 / 14 | 通过 |
+| `msa_q63_k2048_s128_top16` | 基线 | 完整调用 | 首轮 | 1516.297 | 1505.140–1535.660 | 1 / 14 | 通过 |
+
+## mhc
+
+[形状、精度与来源](WORKLOADS.md#mhc)
+
+![mHC mixing 实板时延](evidence/latency/mhc.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `mhc_decode` | 基线 | 完整调用 | 首轮 | 54.295 | 53.752–54.849 | 1 / 14 | 通过 |
+| `mhc_batch` | 基线 | 完整调用 | 首轮 | 234.873 | 229.919–238.451 | 1 / 14 | 通过 |
+| `mhc_tail` | 基线 | 完整调用 | 补测 | 838.657 | 794.757–852.083 | 1 / 14 | 通过 |
+| `mhc_t8` | 基线 | 完整调用 | 首轮 | 60.285 | 59.604–60.928 | 1 / 14 | 通过 |
+| `mhc_t32` | 基线 | 完整调用 | 首轮 | 142.427 | 139.944–148.126 | 1 / 14 | 通过 |
+| `mhc_t128` | 基线 | 完整调用 | 补测 | 451.759 | 443.526–456.231 | 1 / 14 | 通过 |
+
+## add_rmsnorm
+
+[形状、精度与来源](WORKLOADS.md#add_rmsnorm)
+
+![Add + RMSNorm 实板时延](evidence/latency/add_rmsnorm.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `add_rmsnorm_trace_m1_d4096` | 基线 | 驻留同步 | 首轮 | 0.159 | 0.156–0.163 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m7_d4096` | 基线 | 驻留同步 | 首轮 | 0.753 | 0.746–0.764 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m16_d4096` | 基线 | 驻留同步 | 补测 | 1.632 | 1.620–1.648 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m34_d4096` | 基线 | 驻留同步 | 首轮 | 3.716 | 3.555–3.874 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m64_d4096` | 基线 | 驻留同步 | 首轮 | 6.749 | 6.629–6.869 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m170_d4096` | 基线 | 完整调用 | 首轮 | 126.723 | 123.312–127.951 | 1 / 14 | 通过 |
+| `add_rmsnorm_trace_m1_d7168` | 基线 | 驻留同步 | 首轮 | 0.248 | 0.240–0.256 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m7_d7168` | 基线 | 驻留同步 | 首轮 | 1.346 | 1.331–1.360 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m18_d7168` | 基线 | 驻留同步 | 补测 | 3.161 | 3.124–3.208 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m32_d7168` | 基线 | 驻留同步 | 首轮 | 6.147 | 5.829–6.451 | 1 / 128 | 通过 |
+| `add_rmsnorm_trace_m64_d7168` | 基线 | 驻留同步 | 首轮 | 12.370 | 11.679–12.777 | 1 / 128 | 通过、设备环境中断 |
+| `add_rmsnorm_trace_m539_d7168` | 基线 | 完整调用 | 补测 | 534.523 | 531.563–537.836 | 1 / 14 | 通过 |
+
+## row_gather
+
+[形状、精度与来源](WORKLOADS.md#row_gather)
+
+![Row gather 实板时延](evidence/latency/row_gather.png)
+
+| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 | 逻辑工作率（GB/s） |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: |
+| `gather_m128_d128_ordered` | 基线 | 驻留同步 | 首轮 | 0.064 | 0.062–0.067 | 1 / 128 | 通过 | 0.512 |
+| `gather_m128_d128_scrambled` | 基线 | 驻留同步 | 首轮 | 0.063 | 0.061–0.067 | 1 / 128 | 通过 | 0.518 |
+| `gather_m128_d128_hot` | 基线 | 驻留同步 | 首轮 | 0.064 | 0.061–0.071 | 1 / 128 | 通过、设备环境中断 | 0.513 |
+| `gather_m2048_d128_ordered` | 基线 | 驻留同步 | 首轮 | 0.135 | 0.133–0.140 | 1 / 128 | 通过 | 3.88 |
+| `gather_m2048_d128_scrambled` | 基线 | 驻留同步 | 首轮 | 0.134 | 0.132–0.138 | 1 / 128 | 通过 | 3.9 |
+| `gather_m2048_d128_hot` | 基线 | 驻留同步 | 首轮 | 0.136 | 0.134–0.138 | 1 / 128 | 通过 | 3.86 |
+| `gather_m128_d1024_ordered` | 基线 | 驻留同步 | 首轮 | 0.062 | 0.061–0.066 | 1 / 128 | 通过 | 4.2 |
+| `gather_m128_d1024_scrambled` | 基线 | 驻留同步 | 首轮 | 0.063 | 0.062–0.066 | 1 / 128 | 通过 | 4.16 |
+| `gather_m128_d1024_hot` | 基线 | 驻留同步 | 首轮 | 0.068 | 0.067–0.071 | 1 / 128 | 通过 | 3.85 |
+| `gather_m2048_d1024_ordered` | 基线 | 驻留同步 | 首轮 | 0.150 | 0.148–0.155 | 1 / 128 | 通过 | 27.9 |
+| `gather_m2048_d1024_scrambled` | 基线 | 驻留同步 | 首轮 | 0.152 | 0.149–0.157 | 1 / 128 | 通过 | 27.7 |
+| `gather_m2048_d1024_hot` | 基线 | 驻留同步 | 首轮 | 0.156 | 0.154–0.161 | 1 / 128 | 通过 | 26.9 |
 
 ## 同输入 GEMM 调度对照
 
-| 配置 | 成对块 | K128 (µs) | K256 (µs) | K128/K256 | 块中位数观测范围 |
+| 配置 | 配对块 | K128（ms） | K256（ms） | K128/K256 | 块间观测范围 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `gemm_trace_m1_n4096_k4096` | 3 | 2261.609 | 1524.873 | 1.469× | 1.463–1.483× |
-| `gemm_trace_m7_n4096_k4096` | 3 | 2251.441 | 1524.136 | 1.478× | 1.468–1.482× |
-| `gemm_trace_m32_n4096_k4096` | 3 | 2246.551 | 1532.146 | 1.471× | 1.457–1.478× |
-| `gemm_trace_m64_n4096_k4096` | 3 | 4448.685 | 2990.398 | 1.489× | 1.481–1.489× |
+| `gemm_trace_m1_n4096_k4096` | 3 | 2.262 | 1.525 | 1.469× | 1.463–1.483× |
+| `gemm_trace_m7_n4096_k4096` | 3 | 2.251 | 1.524 | 1.478× | 1.468–1.482× |
+| `gemm_trace_m32_n4096_k4096` | 3 | 2.247 | 1.532 | 1.471× | 1.457–1.478× |
+| `gemm_trace_m64_n4096_k4096` | 3 | 4.449 | 2.990 | 1.489× | 1.481–1.489× |

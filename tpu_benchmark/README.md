@@ -1,17 +1,17 @@
 # TileLang-TPU 算子评测
 
-本库在 BM1690E 上评估从矩阵乘、归约和索引，到推理中的注意力、稀疏路由和状态递推。配置包含生产 trace 的观测维度、DeepBench 卷积几何，以及为隔离编译机制设计的对照。每个登记项都有独立 CPU 参考和真实 TileLang 前端程序。
+本库收录 BM1690E 上的 15 个算子接口和 161 个配置，覆盖矩阵乘、归约、索引、注意力、稀疏路由和状态递推。每个配置都有 TileLang 实现、独立的 CPU 参考和两份固定输入。逐算子结果页提供时延图与明细表。[逐算子时延](EVALUATIONS.md)
 
 | 材料 | 内容 |
 | --- | --- |
-| [评测设计](DESIGN.md) | 算子选择依据、研究问题、对照与证据门槛 |
-| [工作负载表](WORKLOADS.md) · [定义](definitions.json) · [登记清单](workloads.jsonl) | 每项具体形状、精度、来源与计时边界 |
-| [TileLang 实现](operators/kernels.py) · [算子编排](operators/baseline.py) · [CPU 参考](operators/reference.py) | 设备原语、逻辑合同与参考 |
-| [结果](RESULTS.md) | CModel 验收、实板覆盖、逐形状时延和同输入的调度对照 |
+| [实板结果](RESULTS.md) | 覆盖情况、时延概览和 GEMM 同输入调度对照 |
+| [评测设计](DESIGN.md) | 算子选择、输入与输出约定、数值门槛和计时方法 |
+| [工作负载目录](WORKLOADS.md) · [接口定义](definitions.json) · [登记清单](workloads.jsonl) | 配置 ID、形状、精度、来源与后端 |
+| [TileLang 程序](operators/kernels.py) · [调用编排](operators/baseline.py) · [CPU 参考](operators/reference.py) | 算子实现和参考计算 |
 
 ## 运行
 
-在仓库根目录运行。使用 RV 分支的 TileLang 与 TVM，编译原生库时参考[构建指南](../README.md)。设置 BM1690E 的 PPL SDK，工作目录放在系统 `/tmp` 之外，以供私有 CModel 写出。环境变量 `BM1690E_PYTHON`、`TVM_PYTHON_PATH`、`TVM_LIBRARY_PATH` 和 `TILELANG_LIBRARY_PATH` 可指定另一套同源码构建。
+在仓库根目录运行。先构建当前分支的 TileLang 与 TVM，再指定 BM1690E 的 PPL SDK。CModel 在用户目录下创建独立运行目录。`BM1690E_PYTHON`、`TVM_PYTHON_PATH`、`TVM_LIBRARY_PATH` 和 `TILELANG_LIBRARY_PATH` 可指向相同源码构建的环境。[构建指南](../README.md)
 
 ```bash
 export PPL_PROJECT_ROOT=/absolute/path/to/ppl-sdk
@@ -21,14 +21,25 @@ out=$(mktemp -d "$HOME/tmp/tpu-benchmark.XXXXXXXX")
 ./tpu_benchmark/env.sh cmodel --out "$out" --jobs 6 --timeout 900
 ```
 
-实板运行读取同一输出目录中的匹配 CModel 回执。默认目标为设备 0，队列文件由本机运行环境提供。每份驻留程序默认执行 16 次预热和 64 次计时，完整调用默认 2 次预热和 7 次计时。
+实板运行读取同一输出目录内的 CModel 回执，核对输入和生成程序。目标为设备 0，`--queue` 使用本机的共用板卡锁。每个种子的驻留同步执行 16 次预热和 64 次计时，完整调用执行 2 次预热和 7 次计时。
 
 ```bash
 queue="$HOME/tmp/tilelang/bm1690e_cooptimization_device0.lock"
-./tpu_benchmark/env.sh pcie --out "$out" --queue "$queue" --panel
+./tpu_benchmark/env.sh pcie --out "$out" --queue "$queue"
 python3 -m tpu_benchmark.reporting "$out"
 ```
 
-`--case` 和 `--family` 可多次指定，`--block` 记录独立的实板进程重复。每个种子的 CModel 进程只做正确性验收。实板回执保留原始时延、匹配的数值摘要和设备状态。编译物和逐次日志写入运行目录。
+`--panel` 只运行首轮计划的 113 个配置。可重复传入 `--case` 或 `--family` 来缩小范围，`--block` 为采集块指定编号。管理查询失败或板卡被占用时，当前块停止。`--resume` 从同一块内尚未启动的用例继续。失败或中断用例的实板复测使用新块号，CModel 复测使用新目录。
 
-管理查询失败或共享板卡占用会中止当前块。`--resume` 保留控制进程已登记的状态，继续执行尚未启动的条目。只有工作进程回执的中断条目标为 `interrupted_unindexed`。实板复测此类条目或失败项时使用新块号，CModel 复测使用新的运行目录。结果页只汇总同一块内两份输入都验收通过的计时。原始回执可解压到新目录，再用 `python3 -m tpu_benchmark.reporting <目录> --blocks <块号...> --json` 从归档复算。结果 JSON 的 `pcie_blocks` 记录本次报告使用的块号。
+## 从回执重算时延
+
+报告程序读取采集计划、CModel 验收和实板回执。只有同一块内两个种子都通过的计时才进入汇总。`--blocks` 可指定块号，导出的 JSON 保留用到的块号和各次尝试的状态。生成时延图需要 Matplotlib。[原始回执](evidence/receipts.tar.gz)
+
+```bash
+mkdir -p "$HOME/tmp"
+replay=$(mktemp -d "$HOME/tmp/tpu-benchmark-replay.XXXXXXXX")
+tar -xzf tpu_benchmark/evidence/receipts.tar.gz -C "$replay"
+python3 -m tpu_benchmark.reporting "$replay" --json > "$replay/measurements.json"
+MPLBACKEND=Agg python3 -m tpu_benchmark.reporting.plot_latency "$replay/measurements.json" "$replay/latency"
+python3 -m tpu_benchmark.reporting "$replay" --chart-dir latency > "$replay/EVALUATIONS.md"
+```

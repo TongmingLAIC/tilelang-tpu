@@ -1,60 +1,61 @@
-# BM1690E 评测结果
+# BM1690E 算子实板结果
 
-测量使用 RV 基线 `122bc59a` 与模块切换修复 `92044958`，算子和采集程序对应 `b9fb221e`。源码、清单和库的摘要随原始回执提供。TileLang 原生库从该 RV 源码构建，TVM 使用 gitlink `a8a54d2b` 的本机构建。SDK 是 PPL 1.7.206-gd6c3deaa，设备 runtime 与驱动使用 2.0.0。板卡计划在采集前固定为 113 个公开形状。
+实板时延覆盖 **161/161** 个登记配置、**15/15** 个算子接口，共 **10,642** 个有效计时样本。每个算子的图表都列出配置级 P50 和 P10–P90。[逐算子时延](EVALUATIONS.md)
 
-评测主机为 AMD Ryzen 9 9950X，板卡链路为 PCIe Gen5 ×8。主机阶段及 CPU 参考使用一个 PyTorch 计算线程，环境为 PyTorch 2.13.0+cpu 和 NumPy 2.2.6。
+| 采集批次 | 日期（北京时间） | 通过 / 登记 | 驻留同步 | 完整调用 | 有效样本 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 首轮 | 2026 年 11 月 20 日 | 113/113 | 43 | 70 | 9,172 |
+| 补测 | 2026 年 11 月 23 日 | 48/48 | 7 | 41 | 1,470 |
 
-## CModel 数值验收
+只汇总同一块内两个种子都通过数值验收和设备检查的样本。采集记录保留了 10 次设备环境中断。11 月 23 日补测遇到设备流创建和管理查询超时。板卡恢复后用新块继续采集，两轮的固件恢复回执均随档案保存。有效采样前后读到的 TPU 时钟为 1000 MHz，芯片温度为 42–44 °C。[采集计划和原始回执](evidence/receipts.tar.gz) · [机器可读结果](evidence/measurements.json)
 
-161 个登记形状、15 个接口全部通过。所有形状使用两个种子，四个 GEMM 形状另测试 K256 调度，合计 330 次验收。所有浮点输出的最大 NRMSE 为 `4.70e-4`。验收前填充输出缓冲，整数索引和 gather 数据进行精确比较。模拟器只提供数值证据。
+## 各算子时延
 
-330 项随后在清理后的 `a36ef207` 上复验。五项模拟进程达到执行时限，在新目录复测后通过。两轮的输入、CPU 参考、生成程序及误差统计逐项一致。[分支复验回执](evidence/cmodel-confirmation.tar.gz)
+表中的范围来自各配置的基线 P50。驻留同步从主机发射到流同步返回。完整调用还包含主机编排、逐阶段模块装卸和张量传输。每个算子的详细图表给出单个配置的时延和样本数。[计时协议](DESIGN.md#计时与利用率)
 
-MoE 按每位专家的 token 数合批。256 专家的均衡用例 `T=32,topk=8` 将设备调用减至 64 次，两份完整输入均通过验收。GDN 合批独立状态，使 `B=4,Hv=32,T=1` 的设备调用从 128 次减至 4 次。调用数来自算子回执。
+| 算子 | 已测 / 登记 | 驻留同步 P50（ms） | 完整调用 P50（ms） | 时延图 |
+| --- | ---: | ---: | ---: | --- |
+| [GEMM](EVALUATIONS.md#gemm) | 20/20 | 0.291–4.446 | 119.996–1,253.307 | [图](evidence/latency/gemm.png) |
+| [RMSNorm](EVALUATIONS.md#rmsnorm) | 16/16 | 0.142–8.204 | 119.643–512.625 | [图](evidence/latency/rmsnorm.png) |
+| [SwiGLU FFN](EVALUATIONS.md#ffn) | 7/7 | — | 226.658–3,115.914 | [图](evidence/latency/ffn.png) |
+| [GQA prefill](EVALUATIONS.md#gqa_prefill) | 13/13 | — | 164.155–1,472.040 | [图](evidence/latency/gqa_prefill.png) |
+| [Paged GQA decode](EVALUATIONS.md#paged_decode) | 14/14 | — | 280.904–2,212.522 | [图](evidence/latency/paged_decode.png) |
+| [GDN](EVALUATIONS.md#gdn) | 12/12 | — | 59.926–9,873.205 | [图](evidence/latency/gdn.png) |
+| [MoE](EVALUATIONS.md#moe) | 8/8 | — | 251.985–4,856.975 | [图](evidence/latency/moe.png) |
+| [W4A16](EVALUATIONS.md#w4a16) | 8/8 | 15.758–31.443 | 170.613–576.882 | [图](evidence/latency/w4a16.png) |
+| [Conv2D](EVALUATIONS.md#conv2d) | 9/9 | — | 53.327–121.367 | [图](evidence/latency/conv2d.png) |
+| [MLA decode](EVALUATIONS.md#mla_decode) | 8/8 | — | 162.086–509.423 | [图](evidence/latency/mla_decode.png) |
+| [CSA-style decode](EVALUATIONS.md#csa_decode) | 9/9 | — | 161.240–221.642 | [图](evidence/latency/csa_decode.png) |
+| [MSA-style prefill](EVALUATIONS.md#msa_prefill) | 7/7 | — | 1,409.944–6,402.373 | [图](evidence/latency/msa_prefill.png) |
+| [mHC mixing](EVALUATIONS.md#mhc) | 6/6 | — | 54.295–838.657 | [图](evidence/latency/mhc.png) |
+| [Add + RMSNorm](EVALUATIONS.md#add_rmsnorm) | 12/12 | 0.159–12.370 | 126.723–534.523 | [图](evidence/latency/add_rmsnorm.png) |
+| [Row gather](EVALUATIONS.md#row_gather) | 12/12 | 0.062–0.156 | — | [图](evidence/latency/row_gather.png) |
 
-补充边界测试覆盖 GDN 状态接续、分页尾槽与非法页、W4 奇数 K、CSA 平手、MSA 因果和 gather 重复/非法行。两个编程模型的 CModel 模块交替回归均通过。[边界回执](evidence/edges.json) · [模块复用 issue](https://github.com/TongmingLAIC/tilelang-tpu/issues/54) · [编译器修复 PR](https://github.com/TongmingLAIC/tilelang-tpu/pull/55)
-
-## 实板计时
-
-驻留同步从 C++ 发射到流同步完成，模块和设备缓冲在测前准备。图级完整调用从标准主机张量开始，包含主机编排、逐阶段模块装卸及张量传输。两种指标均在测前和末次调用核验结果。设备事件计时与引擎利用率等待独立标定。
-
-有效实板采样覆盖 **113/113** 个预定形状和 **15/15** 个接口，其中驻留 43 个、完整调用 70 个。计入统计的原始耗时样本为 9,172 个，包含已配对调度的重复。有效区块的样本按两份输入等权汇总。采样前后读得 TPU 时钟 1000 MHz，温度 42–44 °C。
-
-采样中出现共享板卡竞用及管理查询超时。中断的用例保留记录，只有同一块中两份输入都通过数值和设备检查的时间才进入统计。逐形状状态给出完整分母。[逐形状结果](EVALUATIONS.md) · [可机读结果](evidence/measurements.json) · [原始回执](evidence/receipts.tar.gz)
-
-板卡在 20:25 完成固件重载并恢复 `Active`。恢复后的样本使用新的测量块，原失败回执留档。
-
-| 算子 | 代表配置 | 计时边界 | P50（µs） |
-| --- | --- | --- | ---: |
-| gemm | `gemm_trace_m1_n4096_k4096` | 驻留同步 | 2,261.61 |
-| rmsnorm | `rmsnorm_trace_m7_d4096` | 驻留同步 | 595.88 |
-| ffn | `ffn_tokens_1` | 完整调用 | 226,657.58 |
-| gqa_prefill | `gqa_trace_single_35` | 完整调用 | 229,765.90 |
-| paged_decode | `decode_short` | 完整调用 | 281,090.83 |
-| gdn | `gdn_trace_decode_b1` | 完整调用 | 59,926.17 |
-| moe | `moe_t16_balanced` | 完整调用 | 251,984.79 |
-| w4a16 | `w4_m1_n1024_k4096_g128` | 驻留同步 | 15,774.20 |
-| conv2d | `conv_deepbench_3` | 完整调用 | 54,083.16 |
-| mla_decode | `mla_trace_l508` | 完整调用 | 166,860.80 |
-| csa_decode | `csa_c512_full` | 完整调用 | 221,641.63 |
-| msa_prefill | `msa_q64_k2048_s64_top8` | 完整调用 | 1,409,944.06 |
-| mhc | `mhc_decode` | 完整调用 | 54,295.28 |
-| add_rmsnorm | `add_rmsnorm_trace_m7_d4096` | 驻留同步 | 752.85 |
-| row_gather | `gather_m128_d128_ordered` | 驻留同步 | 63.97 |
-
-从 8,192 行的池中选取 2,048 行、每行 1,024 个 BF16 元素时，顺序、随机和热行三种 gather 的驻留 P50 为 150.3–156.0 µs。按选中输出的字节计，逻辑工作率为 26.9–27.9 GB/s。各配置来自一个测量块。
+在 8,192 行的池中选择 2,048 行、每行 1,024 个 BF16 元素时，顺序、随机和热行三种 gather 的驻留 P50 为 0.150–0.156 ms。按选中输出的字节数计算，逻辑工作率为 26.9–27.9 GB/s。各配置来自一个测量块。[Gather 时延和样本](EVALUATIONS.md#row_gather)
 
 ## GEMM 同输入调度对照
 
-在 BF16、N=K=4,096、固定 M/N tile 和相同输入输出布局下，将 K tile 从 128 改为 256。每块交替两套程序的测量顺序。同一形状与种子的两份时延先成对相除，再汇总各块的比值。下表时延只用相同配对块。
+11 月 20 日在 BF16、`N=K=4096` 下固定 M/N 分块和输入输出布局，将 K tile 从 128 增至 256。两种调度在每块交替执行，按同一输入计算时延比。表中的时延只取有效配对块。
 
-| M | 配对块 | K128 P50（µs） | K256 P50（µs） | 加速 | 块间观测范围 |
+| M | 配对块 | K128 P50（ms） | K256 P50（ms） | 加速 | 块间观测范围 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 3 | 2,261.61 | 1,524.87 | 1.469× | 1.463–1.483× |
-| 7 | 3 | 2,251.44 | 1,524.14 | 1.478× | 1.468–1.482× |
-| 32 | 3 | 2,246.55 | 1,532.15 | 1.471× | 1.457–1.478× |
-| 64 | 3 | 4,448.69 | 2,990.40 | 1.489× | 1.481–1.489× |
+| 1 | 3 | 2.262 | 1.525 | 1.469× | 1.463–1.483× |
+| 7 | 3 | 2.251 | 1.524 | 1.478× | 1.468–1.482× |
+| 32 | 3 | 2.247 | 1.532 | 1.471× | 1.457–1.478× |
+| 64 | 3 | 4.449 | 2.990 | 1.489× | 1.481–1.489× |
 
-M=1、7、32 使用相同的物理 M tile。接近的时延符合该实现的填充规则。K256 在这些用例上减少 K 循环次数，结果衡量该调度选择在固定编译器版本上的收益。所有配对发生在同一天，区间为观测范围。跨日 A/A、厂商对照和设备引擎利用率仍待采集。
+四个配置的配对加速为 **1.47–1.49×**。`M=1、7、32` 使用同样的物理 M tile，对应的驻留时延接近。扩大 K tile 减少了规约循环次数。该结果适用于这组形状和固定版本。跨日差异、跨编译器收益以及设备引擎利用率仍需独立的复测或校准。
 
-![GEMM 驻留时延和同输入配对加速](evidence/gemm_k_tiles.png)
+![GEMM 驻留 P50 和同输入配对加速](evidence/gemm_k_tiles.png)
+
+## CModel 正确性
+
+161 个配置按两份固定输入验收，四个 GEMM 配置另验收 K256，合计 **330 项**。浮点输出最大 NRMSE 为 `4.70e-4`，索引和 gather 结果逐位通过。在 `a36ef207` 上复验时，五项模拟进程达到执行时限后复测通过。两轮的输入、参考、生成程序和误差统计逐项一致。CModel 回执只提供正确性证据。[复验回执](evidence/cmodel-confirmation.tar.gz)
+
+六项边界检查覆盖 GDN 状态续算、分页尾槽与非法页、W4 奇数 K、CSA 同分排序、MSA 未来 token 隔离以及 gather 重复和非法行。GDN 的合批把 `B=4,Hv=32,T=1` 的设备调用减至 4 次，合批前为 128 次。256 专家、`T=32,topk=8` 的均衡 MoE 合批后需要 64 次设备调用。[边界回执](evidence/edges.json) · [设备调用对照](evidence/cmodel-confirmation.tar.gz)
+
+## 测量环境与版本
+
+实板使用 AMD Ryzen 9 9950X 主机，PCIe 链路为 Gen5 ×8。主机阶段和 CPU 参考使用单个 PyTorch 计算线程。软件版本为 PyTorch 2.13.0+cpu、NumPy 2.2.6、PPL 1.7.206-gd6c3deaa，设备运行时和驱动为 2.0.0。
+
+两轮采集使用同一套构建。代码以 RV `122bc59a` 为基线，并加上 CModel 模块切换修复 `92044958`。采集程序和算子对应 `b9fb221e`，TVM 构建对应 `a8a54d2b`。使用归档中的 `provenance.json` 核对源码和库的摘要。[原始回执](evidence/receipts.tar.gz) · [CModel 切换问题](https://github.com/TongmingLAIC/tilelang-tpu/issues/54) · [修复 PR](https://github.com/TongmingLAIC/tilelang-tpu/pull/55)

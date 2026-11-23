@@ -1,14 +1,29 @@
 """Recompute per-shape coverage and timing from immutable benchmark receipts."""
 import argparse
 from collections import Counter
+from datetime import datetime
 from hashlib import sha256
 import json
 import math
 from pathlib import Path
 from statistics import median
 import tarfile
+from zoneinfo import ZoneInfo
 
 from ..catalog import definitions, workloads
+from . import FAMILY_NAMES
+
+
+SCOPE_NAMES = {"resident": "驻留同步", "complete": "完整调用"}
+BOARD_STATUS_NAMES = {
+    "cmodel_gate_missing_or_failed": "CModel 验收缺失或失败",
+    "error": "执行异常",
+    "infrastructure_error": "设备环境中断",
+    "interrupted_unindexed": "采集进程中断",
+    "unsupported": "后端不支持",
+    "worker_exit_failed": "执行进程失败",
+    "wrong_output": "输出不符",
+}
 
 
 def read(path):
@@ -20,16 +35,17 @@ def geometry(shape):
 
 
 def inventory(cases):
-    lines = ["# 公开工作负载表", "", "每行固定计算合同、精度、形状及计时边界。"
-             "原始 trace 轴、统一样本和来源记录见[登记清单](workloads.jsonl)。", "",
-             "| 算子 | 分级 | 公开配置 | 预定实板配置 |", "| --- | --- | ---: | ---: |"]
     groups = definitions()["families"]
+    lines = ["# 工作负载目录", "", "每个配置固定形状、精度、后端和计时口径。`--panel` 选用首轮实板计划，"
+             "完整目录也包含长序列、分组和尾块等配置。原始 trace 轴、输入来源和版本见[登记清单](workloads.jsonl)，"
+             "实测时延见[逐算子结果](EVALUATIONS.md)。", "",
+             "| 算子 | 类型 / 用途 | 登记配置 | 首轮实板计划 |", "| --- | --- | ---: | ---: |"]
     for family, spec in groups.items():
         selected = [x for x in cases.values() if x["family"] == family]
-        lines.append(f"| {family} | {spec['level']} / {spec['tier']} | "
+        lines.append(f"| [{FAMILY_NAMES[family]}](#{family}) | {spec['level']} / {spec['tier']} | "
                      f"{len(selected)} | {sum(x['board_panel'] for x in selected)} |")
     for family in groups:
-        lines.extend(["", f"## {family}", "", "| ID | 形状 | 精度 | 来源 | 后端 | 计时边界 | 实板面板 |",
+        lines.extend(["", f"## {family}", "", "| 配置 ID | 形状 | 精度 | 来源 | 后端 | 计时口径 | 首轮计划 |",
                       "| --- | --- | --- | --- | --- | --- | --- |"])
         for case in cases.values():
             if case["family"] != family:
@@ -38,7 +54,7 @@ def inventory(cases):
             source = origin.get("definition", origin.get("collection", origin["kind"]))
             panel = "是" if case["board_panel"] else "—"
             lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {case['precision']} | "
-                         f"{source} | {case['model']} | {case['scope']} | {panel} |")
+                         f"{source} | {case['model']} | {SCOPE_NAMES[case['scope']]} | {panel} |")
     return "\n".join(lines) + "\n"
 
 
@@ -115,6 +131,7 @@ def measure(directory, cases, blocks):
             keys = [(case["id"], strategy, seed) for seed in seeds]
             functional = [good(cmodel.get(key), directory, identity, "cmodel") for key in keys]
             series = {}
+            days = set()
             observation = {"case": case["id"], "family": case["family"], "schedule": strategy,
                            "shape": case["shape"], "precision": case["precision"], "scope": case["scope"],
                            "model": case["model"], "board_panel": case["board_panel"],
@@ -146,6 +163,8 @@ def measure(directory, cases, blocks):
                     elif gate["sources"] != receipt["sources"]:
                         raise ValueError("staged source identity changed")
                 series[block] = [item["sample_us"] for item in timed]
+                days.update(datetime.fromisoformat(items[key]["started_utc"]).astimezone(
+                    ZoneInfo("Asia/Shanghai")).date().isoformat() for key in keys if "started_utc" in items[key])
             if series:
                 mids = {block: [median(sample) for sample in inputs] for block, inputs in series.items()}
                 observations = [time for per_seed in series.values() for sample in per_seed for time in sample]
@@ -153,7 +172,7 @@ def measure(directory, cases, blocks):
                 observation.update(
                     blocks=len(mids), sample_count=len(observations), median_us=timing,
                     p10_us=quantile(observations, 0.10), p90_us=quantile(observations, 0.90),
-                    block_medians_us={b: median(values) for b, values in mids.items()})
+                    block_medians_us={b: median(values) for b, values in mids.items()}, board_dates=sorted(days))
                 if case["family"] == "gemm":
                     s = case["shape"]
                     observation["useful_tflop_s"] = 2 * s["M"] * s["N"] * s["K"] / timing / 1e6
@@ -186,6 +205,9 @@ def measure(directory, cases, blocks):
         "board_families_measured": len({row["family"] for row in measured_panel}),
         "board_scopes": dict(Counter(row["scope"] for row in measured_panel)),
         "additional_board_cases_measured": len(measured) - len(measured_panel),
+        "board_cases_measured_total": len(measured),
+        "board_scopes_total": dict(Counter(row["scope"] for row in measured)),
+        "board_dates": sorted({day for row in rows for day in row.get("board_dates", [])}),
         "valid_board_timing_samples": sum(row.get("sample_count", 0) for row in rows),
         "invalidated_infrastructure_events": sum(row["status"] == "infrastructure_error" for row in attempts),
         "monitored_clocks_mhz": sorted({int(row["tpu_clk"].removesuffix("M")) for row in health}),
@@ -195,50 +217,68 @@ def measure(directory, cases, blocks):
             "rows": rows, "paired_gemm": paired}
 
 
-def render(result):
+def _board_status(row):
+    statuses = {status for group in row["pcie_statuses"].values() for status in group if status != "untested"}
+    labels = [BOARD_STATUS_NAMES.get(status, status) for status in sorted(statuses - {"passed"})]
+    if "passed" in statuses:
+        labels.insert(0, "通过" if "median_us" in row else "缺同块双种子时延")
+    return "、".join(labels) or "待测"
+
+
+def render(result, chart_dir=None):
     rows = result["rows"]
-    primary = [r for r in rows if r["schedule"] == "default"]
-    lines = ["# 工作负载执行覆盖和时延", "",
-             "| 算子 | 登记 | CModel 双输入通过 | 实板计划 | 实板双输入计时 |",
-             "| --- | ---: | ---: | ---: | ---: |"]
-    for family in definitions()["families"]:
-        group = [r for r in primary if r["family"] == family]
-        valid = sum(all(x == "passed" for x in r["cmodel_statuses"]) for r in group)
-        lines.append(f"| {family} | {len(group)} | {valid} | {sum(r['board_panel'] for r in group)} | "
-                     f"{sum(r['board_panel'] and 'median_us' in r for r in group)} |")
-    lines.extend(["", "GEMM 的工作率按逻辑 FLOP 计算，gather 的工作率按选中输出的字节计算，两者均使用本行计时边界。", "",
-                  "| 登记配置 | 调度 | 边界 | CModel | 最大 NRMSE | 实板状态 | 实板块/次数 | P50 (µs) | P10–P90 (µs) | 逻辑工作率 |",
-                  "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |"])
-    for row in rows:
-        counts = Counter(row["cmodel_statuses"])
-        status = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
-        nrmse = f"{row['cmodel_max_nrmse']:.2e}" if "cmodel_max_nrmse" in row else "—"
-        if "median_us" in row:
-            sample = f"{row['blocks']} / {row['sample_count']}"
-            timings = f"{row['median_us']:.3f} | {row['p10_us']:.3f}–{row['p90_us']:.3f}"
-        else:
-            sample, timings = "—", "— | —"
-        attempted = {s for values in row["pcie_statuses"].values() for s in values if s != "untested"}
-        if "passed" in attempted and "median_us" not in row:
-            attempted.remove("passed")
-            attempted.add("仅单输入通过")
-        board = ", ".join(sorted(attempted)) or ("待测" if row["board_panel"] else "计划外")
-        rate = "—"
-        if "useful_tflop_s" in row:
-            rate = f"{row['useful_tflop_s']:.3g} TFLOP/s"
-        if "selected_output_gb_s" in row:
-            rate = f"{row['selected_output_gb_s']:.3g} GB/s"
-        lines.append(f"| `{row['case']}` | {row['schedule']} | {row['scope']} | {status} | {nrmse} | "
-                     f"{board} | {sample} | {timings} | {rate} |")
+    groups = {family: [row for row in rows if row["family"] == family] for family in definitions()["families"]}
+    lines = ["# BM1690E 逐算子时延", "",
+             "表中时延均来自实板。P50 先在每个种子内取中位数，再对两个种子等权汇总，最后取各块的中位数。"
+             "P10–P90 是原始时延样本的分位数。驻留同步与完整调用各有计时起点，详见[计时协议](DESIGN.md#计时与利用率)。"
+             "逐形状参数见[工作负载目录](WORKLOADS.md)。", ""]
+    if chart_dir is not None:
+        lines.extend(["图中圆点表示 P50，横线覆盖 P10 到 P90。每个面板在横轴标明计时单位和刻度。", ""])
+    lines.extend(["| 算子 | CModel 双种子通过 | 首轮实板 | 补测实板 | 实板合计 |",
+                  "| --- | ---: | ---: | ---: | ---: |"])
+    for family, group in groups.items():
+        primary = [row for row in group if row["schedule"] == "default"]
+        valid = sum(all(status == "passed" for status in row["cmodel_statuses"]) for row in primary)
+        measured = [row for row in primary if "median_us" in row]
+        panel = sum(row["board_panel"] for row in primary)
+        panel_measured = sum(row["board_panel"] for row in measured)
+        supplemental = f"{len(measured) - panel_measured}/{len(primary) - panel}" if panel < len(primary) else "—"
+        lines.append(f"| [{FAMILY_NAMES[family]}](#{family}) | {valid}/{len(primary)} | {panel_measured}/{panel} | "
+                     f"{supplemental} | {len(measured)}/{len(primary)} |")
+    for family, group in groups.items():
+        lines.extend(["", f"## {family}", "", f"[形状、精度与来源](WORKLOADS.md#{family})", ""])
+        if chart_dir is not None and any("median_us" in row for row in group):
+            lines.extend([f"![{FAMILY_NAMES[family]} 实板时延]({chart_dir}/{family}.png)", ""])
+        rate = {"gemm": ("useful_tflop_s", "TFLOP/s"), "row_gather": ("selected_output_gb_s", "GB/s")}.get(family)
+        columns = "| 配置 | 调度 | 计时口径 | 批次 | P50（ms） | P10–P90（ms） | 块数 / 样本数 | 实板状态 |"
+        rules = "| --- | --- | --- | --- | ---: | ---: | ---: | --- |"
+        if rate:
+            columns += f" 逻辑工作率（{rate[1]}） |"
+            rules += " ---: |"
+        lines.extend([columns, rules])
+        for row in group:
+            if "median_us" in row:
+                samples = f"{row['blocks']} / {row['sample_count']}"
+                timings = f"{row['median_us'] / 1000:.3f} | {row['p10_us'] / 1000:.3f}–{row['p90_us'] / 1000:.3f}"
+            else:
+                samples, timings = "—", "— | —"
+            batch = "首轮" if row["board_panel"] else "补测"
+            schedule = {"default": "基线", "wide_k": "K256"}.get(row["schedule"], row["schedule"])
+            cells = (f"| `{row['case']}` | {schedule} | {SCOPE_NAMES[row['scope']]} | {batch} | "
+                     f"{timings} | {samples} | {_board_status(row)} |")
+            if rate:
+                value = f"{row[rate[0]]:.3g}" if rate[0] in row else "—"
+                cells += f" {value} |"
+            lines.append(cells)
     if result["paired_gemm"]:
         lines.extend(["", "## 同输入 GEMM 调度对照", "",
-                      "| 配置 | 成对块 | K128 (µs) | K256 (µs) | K128/K256 | 块中位数观测范围 |",
+                      "| 配置 | 配对块 | K128（ms） | K256（ms） | K128/K256 | 块间观测范围 |",
                       "| --- | ---: | ---: | ---: | ---: | ---: |"])
         for row in result["paired_gemm"]:
             low, high = row["observed_range"]
             times = row["matched_median_us"]
-            lines.append(f"| `{row['case']}` | {row['blocks']} | {times['default']:.3f} | "
-                         f"{times['wide_k']:.3f} | {row['speedup']:.3f}× | {low:.3f}–{high:.3f}× |")
+            lines.append(f"| `{row['case']}` | {row['blocks']} | {times['default'] / 1000:.3f} | "
+                         f"{times['wide_k'] / 1000:.3f} | {row['speedup']:.3f}× | {low:.3f}–{high:.3f}× |")
     return "\n".join(lines) + "\n"
 
 
@@ -246,7 +286,8 @@ def archive(directory, output, blocks):
     """Keep raw numerical/timing receipts and the plans needed to recompute the tables."""
     with tarfile.open(output, "x:gz") as tar:
         tar.add(directory / "provenance.json", arcname="provenance.json")
-        for filename in ("board-recovery.json", "cmodel-comparison.json"):
+        for filename in ("board-recovery.json", "board-extension.json", "board-extension-recovery.json",
+                         "cmodel-comparison.json"):
             metadata = directory / filename
             if metadata.is_file():
                 tar.add(metadata, arcname=filename)
@@ -263,8 +304,9 @@ def archive(directory, output, blocks):
         modes = {"cmodel", *(f"pcie-{block}" for block in blocks)}
         receipts = {p.parent for p in (directory / "runs").rglob("receipt.json") if p.parent.name in modes}
         for path in sorted(attempts.keys() | receipts):
-            artifacts = ("kernel.c", "kernel.cpp", "kernel.h", "build.json") if attempts.get(path) == "passed" else (
-                "stderr.log", "stdout.log")
+            artifacts = ("kernel.c", "kernel.cpp", "kernel.h", "build.json", "command-epoch-audit.json")
+            if attempts.get(path) != "passed":
+                artifacts = ("stderr.log", "stdout.log")
             for name in ("receipt.json", *artifacts):
                 artifact = path / name
                 if artifact.is_file():
@@ -278,6 +320,7 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--catalog", action="store_true")
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--chart-dir", help="Markdown path to the per-operator latency figures")
     args = parser.parse_args()
     cases = workloads()
     if args.catalog:
@@ -294,7 +337,7 @@ def main():
     if args.json:
         print(json.dumps(result, indent=2, allow_nan=False))
     else:
-        print(render(result), end="")
+        print(render(result, args.chart_dir), end="")
 
 
 if __name__ == "__main__":
