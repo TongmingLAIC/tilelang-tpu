@@ -2,7 +2,7 @@
 
 ## 算子与形状
 
-公开 trace 提供模型的真实轴，控制组固定其余参数再改变一项执行变量。比如，GEMM 固定权重形状扫描输入行数，行 gather 固定行池扫描索引局部性。161 个配置中有 62 个沿用公开推理 trace 的轴，5 个沿用 DeepBench 的卷积形状。每条登记记录保留精度、输入布局和形状来源。[配置目录](WORKLOADS.md) · [登记清单](workloads.jsonl)
+公开 trace 提供模型的真实轴，控制组固定其余参数再改变一项执行变量。比如，GEMM 固定权重形状扫描输入行数，行 gather 固定行池扫描索引局部性。161 个配置中有 62 个沿用公开推理 trace 的轴，5 个沿用 DeepBench 的卷积形状。每条登记记录保留精度、输入布局和形状来源。[配置目录](../catalog/README.md) · [登记清单](../catalog/workloads.jsonl)
 
 接口、负载、实现和验收分别登记。形状按公开 trace 选取，张量在本库重新生成。GEMM 调度对照固定形状、布局和精度，按相同输入比较用时。各实现通过独立参考检查后再计时。[FlashInfer-Bench](https://arxiv.org/abs/2601.00227) · [DeepBench 卷积表](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/conv_problems.h) · [TritonBench GEMM](https://github.com/meta-pytorch/tritonbench/blob/1bf697fc6096acac88150e467665a03f937a813f/tritonbench/operators/gemm/operator.py) · [KernelBench](https://proceedings.mlr.press/v267/ouyang25a.html)
 
@@ -43,20 +43,20 @@ GQA 与分页注意力覆盖密集评分、共享 KV 头与间接访问。GDN、
 - W4A16 的偶数 K 位置取字节低半，奇数取高半，按组计算 `FP16((q − zero) * scale)`。设备参数使用等价的 UINT32 打包与 FP16 元数据。尾 K 的对齐填充用零激活遮蔽。Conv2D 使用 NCHW 输入输出、OIHW 权重，组间独立。
 - CSA Full/Reindex 对候选行累积 index heads 的加权正部内积，选中后和局部窗口一起参加注意力。Reuse 接受已排序 ID。MSA 每个 query/KV 组只用可见 token 的索引内积计算块最大值，按分数及 ID 选择块，再执行块内注意力。mHC 返回预混合 `a @ X` 和流更新 `R @ X + b ⊗ u`。
 
-CPU 参考由 PyTorch 独立计算，GDN 的参考在每步按接口约定使用 FP32 状态。验收检查所有输出的形状、类型和有限性。路由索引与 gather 结果逐位比较。其余输出同时满足逐元素容差 `atol + rtol × |reference|` 和张量 NRMSE 上限 0.02。每个种子都检查调用前后的输入摘要。[验收代码](validation.py)
+CPU 参考由 PyTorch 独立计算，GDN 的参考在每步按接口约定使用 FP32 状态。验收检查所有输出的形状、类型和有限性。路由索引与 gather 结果逐位比较。其余输出同时满足逐元素容差 `atol + rtol × |reference|` 和张量 NRMSE 上限 0.02。每个种子都检查调用前后的输入摘要。[验收代码](../validation.py)
 
-另有六项边界用例，覆盖分页尾槽与非法页、GDN 状态续算、W4 半字节、同分排序、未来 token 隔离以及 gather 的重复和非法索引。用 `tilelang.jit.tpu_cmodel` 启动私有 CModel 进程，在进程内以 `python3 -m tpu_benchmark.check_edges` 运行，传入 `rv` 或 `tpukernel`。[边界用例](check_edges.py) · [边界回执](evidence/edges.json)
+另有六项边界用例，覆盖分页尾槽与非法页、GDN 状态续算、W4 半字节、同分排序、未来 token 隔离以及 gather 的重复和非法索引。用 `tilelang.jit.tpu_cmodel` 启动私有 CModel 进程，在进程内以 `python3 -m tpu_benchmark.check_edges` 运行，传入 `rv` 或 `tpukernel`。[边界用例](../check_edges.py) · [边界回执](../evidence/validation/edges.json)
 
 ## 计时方法
 
-原流程为每个配置登记一个后端。历史记录来自 141 个 TPU-Kernel 配置和 20 个 RV 配置。现在 15 类算子都能选择两种目标编译。W4A16 在 TPU 上用移位、掩码和 FP32 运算解包压缩权重。RV 在矩阵乘中累加每组乘积，TPU-Kernel 先求每组乘积，再在设备上累加到 FP32 输出块。[W4A16 实现](operators/w4a16.py)
+原流程为每个配置登记一个后端。历史记录来自 141 个 TPU-Kernel 配置和 20 个 RV 配置。现在 15 类算子都能选择两种目标编译。W4A16 在 TPU 上用移位、掩码和 FP32 运算解包压缩权重。RV 在矩阵乘中累加每组乘积，TPU-Kernel 先求每组乘积，再在设备上累加到 FP32 输出块。[W4A16 实现](../operators/w4a16.py)
 
 双后端实板表每类选一个代表配置，两侧使用相同形状、精度和输入。计时从主机张量开始，到取回单个算子的输出为止，包含主机编排、模块装卸和数据传输。用种子 73 和 2026 生成两份固定输入。每份输入预热 2 次、计时 7 次。每块先取两份输入各自的中位数，再等权平均。有多个共同采集块时，再取这些块的中位数。板卡计划按种子和采集块交替两后端的先后顺序。
 
 历史记录还有一种起点。输入提前上传后，从发起设备调用计到等待完成。该口径每份输入预热 16 次、计时 64 次。旧表曾为两种起止点各留一列，横杠表示该配置只采了另一列。复算历史数据时沿用各记录的起止点。
 
-每个用例在计时前完成编译和 CPU 参考计算，核对首个输出，计时后核对末次输出和输入摘要。实板运行核对同一后端的 CModel 回执中的输入、参考和生成程序摘要。实板进程开始和结束时都检查设备状态。CModel 用于数值验收，时延取自实板采样。[运行与复算](README.md) · [逐算子用时](EVALUATIONS.md)
+每个用例在计时前完成编译和 CPU 参考计算，核对首个输出，计时后核对末次输出和输入摘要。实板运行核对同一后端的 CModel 回执中的输入、参考和生成程序摘要。实板进程开始和结束时都检查设备状态。CModel 用于数值验收，时延取自实板采样。[运行与复算](../README.md) · [逐算子用时](../EVALUATIONS.md)
 
 ## 采集环境
 
-历史采集程序对应提交 `b9fb221e`，基于 RV `122bc59a` 和 CModel 模块切换修复 `92044958`。两轮使用 BM1690E、PCIe Gen5 ×8、PPL 1.7.206-gd6c3deaa，PyTorch 主机阶段使用单线程。采集计划、设备快照、生成程序摘要和样本均随回执保存。[历史回执](evidence/receipts.tar.gz) · [双后端回执](evidence/paired-receipts.tar.gz) · [CModel 模块切换修复](https://github.com/TongmingLAIC/tilelang-tpu/pull/55)
+历史采集程序对应提交 `b9fb221e`，基于 RV `122bc59a` 和 CModel 模块切换修复 `92044958`。两轮使用 BM1690E、PCIe Gen5 ×8、PPL 1.7.206-gd6c3deaa，PyTorch 主机阶段使用单线程。采集计划、设备快照、生成程序摘要和样本均随回执保存。[历史回执](../evidence/historical-receipts.tar.gz) · [双后端回执](../evidence/paired-receipts.tar.gz) · [CModel 模块切换修复](https://github.com/TongmingLAIC/tilelang-tpu/pull/55)

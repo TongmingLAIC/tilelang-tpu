@@ -43,10 +43,11 @@ def geometry(shape):
 
 def inventory(cases):
     groups = definitions()["families"]
-    lines = ["# 工作负载目录", "", "每个配置固定形状和精度。登记的后端与计时起止点对应历史实板记录。"
-             "用 `--backend both` 可以采集同一配置的两后端用时。`--panel` 选用首轮的 113 个配置。"
-             "原始 trace 轴、输入来源和版本随配置登记。[登记清单](workloads.jsonl) · "
-             "[逐算子用时](EVALUATIONS.md)", "",
+    lines = ["# 工作负载目录", "", "运行时将表中的配置 ID 传给 `--case`。"
+             "登记的后端与计时起止点对应历史实板记录。用 `--backend both` 采集两后端的用时。"
+             "`--panel` 选用首轮的 113 个配置。"
+             "形状来源、原始 trace 轴和版本随配置登记。[配置清单](workloads.jsonl) · "
+             "[算子定义](definitions.json) · [逐算子用时](../EVALUATIONS.md)", "",
              "| 算子 | 类型 / 用途 | 登记配置 | 首轮实板计划 |", "| --- | --- | ---: | ---: |"]
     for family, spec in groups.items():
         selected = [x for x in cases.values() if x["family"] == family]
@@ -337,13 +338,13 @@ def render(result):
         "历史记录使用两种计时起止点。" + SCOPE_NOTES["resident"] + SCOPE_NOTES["complete"],
         "",
         "同一配置沿用登记的计时起止点。旧表的横杠表示该配置只采了另一种起止点。"
-        "时延按毫秒给出。[计时方法](DESIGN.md#计时方法)",
+        "时延按毫秒给出。[计时方法](docs/DESIGN.md#计时方法)",
     ]
     for family, name in FAMILY_NAMES.items():
         group = [row for row in rows if row["family"] == family]
         if not group:
             continue
-        lines.extend(["", f"## {family}", "", f"[{name} 的形状和精度](WORKLOADS.md#{family})", "",
+        lines.extend(["", f"## {family}", "", f"[{name} 的形状和精度](catalog/README.md#{family})", "",
                       "| 配置 | 后端 | 计时起止 | 用时（毫秒） |",
                       "| --- | --- | --- | ---: |"])
         for row in group:
@@ -404,7 +405,7 @@ def render_paired(result):
             tk_cell = rv_cell = "待同批次采集" if scope == rv["scope"] else "起止点不同"
         else:
             tk_cell, rv_cell = (_status(row) for row in (tk, rv))
-        config = f"[{case}](WORKLOADS.md#{family})"
+        config = f"[{case}](catalog/README.md#{family})"
         if schedule != "default":
             config += f"（{SCHEDULE_NAMES[schedule]}）"
         scope_cell = f" {SCOPE_NAMES[scope]} |" if mixed else ""
@@ -432,7 +433,7 @@ def render_release(current, history):
              "[双后端回执](evidence/paired-receipts.tar.gz)", "",
              "## 双后端用时", "", paired, "",
              "## 历史实板用时", "", *historical, "",
-             "[历史回执](evidence/receipts.tar.gz)", ""]
+             "[历史回执](evidence/historical-receipts.tar.gz)", ""]
     return "\n".join(lines)
 
 

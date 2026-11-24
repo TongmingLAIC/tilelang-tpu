@@ -3,9 +3,10 @@ from functools import cache
 import json
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-DEFINITIONS = ROOT / "definitions.json"
-WORKLOADS = ROOT / "workloads.jsonl"
+CATALOG = Path(__file__).resolve().parent
+ROOT = CATALOG.parent
+DEFINITIONS = CATALOG / "definitions.json"
+WORKLOADS = CATALOG / "workloads.jsonl"
 
 
 @cache

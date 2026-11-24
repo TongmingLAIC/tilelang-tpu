@@ -11,21 +11,21 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 | 算子 | 配置 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | --- | ---: | ---: |
-| GEMM | [gemm_trace_m1_n256_k7168](WORKLOADS.md#gemm) | 55.278 | 55.289 |
-| RMSNorm | [rmsnorm_trace_m1_d4096](WORKLOADS.md#rmsnorm) | 54.611 | 54.914 |
-| SwiGLU FFN | [ffn_tokens_1](WORKLOADS.md#ffn) | 223.220 | 223.660 |
-| GQA prefill | [gqa_trace_single_1](WORKLOADS.md#gqa_prefill) | 164.609 | 163.471 |
-| Paged GQA decode | [decode_p64_l512_ordered](WORKLOADS.md#paged_decode) | 277.206 | 280.428 |
-| GDN | [gdn_trace_decode_b1](WORKLOADS.md#gdn) | 60.955 | 57.807 |
-| MoE | [moe_t16_balanced](WORKLOADS.md#moe) | 247.020 | 246.511 |
-| W4A16 | [w4_m1_n1024_k4096_g128](WORKLOADS.md#w4a16) | 151.458 | 69.979 |
-| Conv2D | [conv_deepbench_0](WORKLOADS.md#conv2d) | 55.945 | 55.769 |
-| MLA decode | [mla_trace_l8](WORKLOADS.md#mla_decode) | 163.998 | 161.540 |
-| CSA-style decode | [csa_c4096_reuse](WORKLOADS.md#csa_decode) | 162.314 | 161.840 |
-| MSA-style prefill | [msa_q64_k2048_s64_top8](WORKLOADS.md#msa_prefill) | 1391.932 | 1387.486 |
-| mHC mixing | [mhc_decode](WORKLOADS.md#mhc) | 55.454 | 55.194 |
-| Add + RMSNorm | [add_rmsnorm_trace_m1_d4096](WORKLOADS.md#add_rmsnorm) | 54.821 | 54.600 |
-| Row gather | [gather_m128_d1024_ordered](WORKLOADS.md#row_gather) | 60.072 | 60.276 |
+| GEMM | [gemm_trace_m1_n256_k7168](catalog/README.md#gemm) | 55.278 | 55.289 |
+| RMSNorm | [rmsnorm_trace_m1_d4096](catalog/README.md#rmsnorm) | 54.611 | 54.914 |
+| SwiGLU FFN | [ffn_tokens_1](catalog/README.md#ffn) | 223.220 | 223.660 |
+| GQA prefill | [gqa_trace_single_1](catalog/README.md#gqa_prefill) | 164.609 | 163.471 |
+| Paged GQA decode | [decode_p64_l512_ordered](catalog/README.md#paged_decode) | 277.206 | 280.428 |
+| GDN | [gdn_trace_decode_b1](catalog/README.md#gdn) | 60.955 | 57.807 |
+| MoE | [moe_t16_balanced](catalog/README.md#moe) | 247.020 | 246.511 |
+| W4A16 | [w4_m1_n1024_k4096_g128](catalog/README.md#w4a16) | 151.458 | 69.979 |
+| Conv2D | [conv_deepbench_0](catalog/README.md#conv2d) | 55.945 | 55.769 |
+| MLA decode | [mla_trace_l8](catalog/README.md#mla_decode) | 163.998 | 161.540 |
+| CSA-style decode | [csa_c4096_reuse](catalog/README.md#csa_decode) | 162.314 | 161.840 |
+| MSA-style prefill | [msa_q64_k2048_s64_top8](catalog/README.md#msa_prefill) | 1391.932 | 1387.486 |
+| mHC mixing | [mhc_decode](catalog/README.md#mhc) | 55.454 | 55.194 |
+| Add + RMSNorm | [add_rmsnorm_trace_m1_d4096](catalog/README.md#add_rmsnorm) | 54.821 | 54.600 |
+| Row gather | [gather_m128_d1024_ordered](catalog/README.md#row_gather) | 60.072 | 60.276 |
 
 ## 历史实板用时
 
@@ -33,11 +33,11 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 历史记录使用两种计时起止点。输入预先放在板上，从发起设备调用计到等待完成。从给定的主机张量计到取回单个算子的输出，包含主机编排、模块装卸和传输。
 
-同一配置沿用登记的计时起止点。旧表的横杠表示该配置只采了另一种起止点。时延按毫秒给出。[计时方法](DESIGN.md#计时方法)
+同一配置沿用登记的计时起止点。旧表的横杠表示该配置只采了另一种起止点。时延按毫秒给出。[计时方法](docs/DESIGN.md#计时方法)
 
 ### gemm
 
-[GEMM 的形状和精度](WORKLOADS.md#gemm)
+[GEMM 的形状和精度](catalog/README.md#gemm)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -68,7 +68,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### rmsnorm
 
-[RMSNorm 的形状和精度](WORKLOADS.md#rmsnorm)
+[RMSNorm 的形状和精度](catalog/README.md#rmsnorm)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -91,7 +91,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### ffn
 
-[SwiGLU FFN 的形状和精度](WORKLOADS.md#ffn)
+[SwiGLU FFN 的形状和精度](catalog/README.md#ffn)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -105,7 +105,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### gqa_prefill
 
-[GQA prefill 的形状和精度](WORKLOADS.md#gqa_prefill)
+[GQA prefill 的形状和精度](catalog/README.md#gqa_prefill)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -125,7 +125,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### paged_decode
 
-[Paged GQA decode 的形状和精度](WORKLOADS.md#paged_decode)
+[Paged GQA decode 的形状和精度](catalog/README.md#paged_decode)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -146,7 +146,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### gdn
 
-[GDN 的形状和精度](WORKLOADS.md#gdn)
+[GDN 的形状和精度](catalog/README.md#gdn)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -165,7 +165,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### moe
 
-[MoE 的形状和精度](WORKLOADS.md#moe)
+[MoE 的形状和精度](catalog/README.md#moe)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -180,7 +180,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### w4a16
 
-[W4A16 的形状和精度](WORKLOADS.md#w4a16)
+[W4A16 的形状和精度](catalog/README.md#w4a16)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -195,7 +195,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### conv2d
 
-[Conv2D 的形状和精度](WORKLOADS.md#conv2d)
+[Conv2D 的形状和精度](catalog/README.md#conv2d)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -211,7 +211,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### mla_decode
 
-[MLA decode 的形状和精度](WORKLOADS.md#mla_decode)
+[MLA decode 的形状和精度](catalog/README.md#mla_decode)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -226,7 +226,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### csa_decode
 
-[CSA-style decode 的形状和精度](WORKLOADS.md#csa_decode)
+[CSA-style decode 的形状和精度](catalog/README.md#csa_decode)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -242,7 +242,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### msa_prefill
 
-[MSA-style prefill 的形状和精度](WORKLOADS.md#msa_prefill)
+[MSA-style prefill 的形状和精度](catalog/README.md#msa_prefill)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -256,7 +256,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### mhc
 
-[mHC mixing 的形状和精度](WORKLOADS.md#mhc)
+[mHC mixing 的形状和精度](catalog/README.md#mhc)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -269,7 +269,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### add_rmsnorm
 
-[Add + RMSNorm 的形状和精度](WORKLOADS.md#add_rmsnorm)
+[Add + RMSNorm 的形状和精度](catalog/README.md#add_rmsnorm)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -288,7 +288,7 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 
 ### row_gather
 
-[Row gather 的形状和精度](WORKLOADS.md#row_gather)
+[Row gather 的形状和精度](catalog/README.md#row_gather)
 
 | 配置 | 后端 | 计时起止 | 用时（毫秒） |
 | --- | --- | --- | ---: |
@@ -305,4 +305,4 @@ CModel 在两后端均通过的配置有 161 个，共通过 660 次数值验收
 | `gather_m2048_d1024_scrambled` | RV | 输入在板上 | 0.152 |
 | `gather_m2048_d1024_hot` | RV | 输入在板上 | 0.156 |
 
-[历史回执](evidence/receipts.tar.gz)
+[历史回执](evidence/historical-receipts.tar.gz)

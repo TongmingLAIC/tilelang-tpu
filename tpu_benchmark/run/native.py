@@ -6,7 +6,7 @@ import re
 from benchmark.tpu_ops.build import build_runner, command, digest
 from benchmark.tpu_ops.command_safety import require_board_source
 
-from .operators import build_program
+from ..operators import build_program
 
 
 SAMPLES = re.compile(r"^TPU_BENCH_SAMPLES_US=(\[.*\])$", re.M)

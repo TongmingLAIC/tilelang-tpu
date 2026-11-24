@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from .catalog import DEFINITIONS, ROOT, WORKLOADS, definitions, workloads
+from ..catalog import CATALOG, DEFINITIONS, ROOT, WORKLOADS, definitions, workloads
 
 BACKENDS = ("tpukernel", "rv")
 
@@ -45,11 +45,12 @@ def file_hash(path):
 def identity():
     repo = ROOT.parent
     sdk = Path(os.environ["PPL_PROJECT_ROOT"])
-    files = [*sorted(ROOT.glob("*.py")), *sorted((ROOT / "operators").glob("*.py")),
-             DEFINITIONS, WORKLOADS, sdk / "bin/ppl-compile", sdk / "inc/ppl_wrapper_func.h",
-             repo / "src/tl_templates/tpu/main_template.cpp",
-             Path(os.environ["TVM_LIBRARY_PATH"]) / "libtvm.so",
-             Path(os.environ["TILELANG_LIBRARY_PATH"]) / "libtilelang_module.so"]
+    source_dirs = (ROOT, CATALOG, ROOT / "run", ROOT / "operators")
+    files = [path for directory in source_dirs for path in sorted(directory.glob("*.py"))]
+    files += [DEFINITIONS, WORKLOADS, sdk / "bin/ppl-compile", sdk / "inc/ppl_wrapper_func.h",
+              repo / "src/tl_templates/tpu/main_template.cpp",
+              Path(os.environ["TVM_LIBRARY_PATH"]) / "libtvm.so",
+              Path(os.environ["TILELANG_LIBRARY_PATH"]) / "libtilelang_module.so"]
     files += [repo / "benchmark/tpu_ops" / name for name in ("build.py", "native_runner.cpp", "command_safety.py")]
     files += [repo / "tilelang/jit/adapter" / name for name in ("tpu.py", "libgen.py", "wrapper.py")]
     return {"tilelang_commit": subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -63,7 +64,7 @@ def identity():
 
 def result_check(contract, expected, actual, *, exact=False):
     import torch
-    from .validation import compare
+    from ..validation import compare
 
     if set(expected) != set(contract) or set(actual) != set(contract):
         raise ValueError("output names differ from the registered definition")
@@ -82,9 +83,9 @@ def run_worker(args):
     import torch
 
     from .native import ResidentCall, tensor_bytes
-    from .operators import Engine, run_operator
-    from .operators.reference import fixtures, reference
-    from .validation import output_contract
+    from ..operators import Engine, run_operator
+    from ..operators.reference import fixtures, reference
+    from ..validation import output_contract
 
     torch.set_num_threads(1)
     case = workloads()[args.case]
@@ -447,7 +448,3 @@ def main():
         args.case = cases[0]["id"]
         return run_worker(args)
     return run_panel(args, cases)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
