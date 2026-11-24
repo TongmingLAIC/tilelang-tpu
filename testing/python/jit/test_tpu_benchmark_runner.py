@@ -1,4 +1,4 @@
-"""Regression tests for the operator benchmark controller without board access."""
+"""Regression tests for collecting and reporting benchmark results without board access."""
 
 import fcntl
 from hashlib import sha256
@@ -10,6 +10,7 @@ import pytest
 
 from tpu_benchmark import run
 from tpu_benchmark.catalog import workloads
+from tpu_benchmark.reporting.__main__ import board_blocks, measure, render
 
 
 def test_resume_does_not_accept_a_worker_receipt_without_controller_exit(tmp_path, monkeypatch):
@@ -53,3 +54,27 @@ def test_second_controller_cannot_mutate_the_same_results_directory(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX)
         with pytest.raises(RuntimeError, match="another benchmark process owns"):
             run.run_panel(SimpleNamespace(out=tmp_path), [])
+
+
+def test_report_shows_the_reason_for_each_missing_backend(tmp_path):
+    name = "gather_m128_d128_ordered"
+    cases = {name: workloads()[name]}
+    identity = {"timing": "call", "sdk": "/sdk"}
+    fingerprint = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    run.put(tmp_path / "provenance.json", {"identity": identity, "sha256": fingerprint})
+    run.put(tmp_path / "cmodel-index.json", [])
+    run.put(tmp_path / "pcie-plan-1.json", {
+        "sampling": dict(resident_warmups=16, resident_repeats=64, complete_warmups=2, complete_repeats=7),
+        "timing": "call",
+        "tasks": [[name, "default", seed, backend] for seed in (73, 2026) for backend in run.BACKENDS],
+    })
+
+    assert board_blocks(tmp_path) == [1]
+    run.put(tmp_path / "pcie-index-1.json", [
+        {"runtime": "pcie", "case": name, "schedule": "default", "seed": 73,
+         "block": 1, "backend": "tpukernel", "status": "infrastructure_error",
+         "error": "PCIe worker timed out or left a live descendant"},
+    ])
+    report = render(measure(tmp_path, cases, [1]))
+
+    assert f"| `{name}` | 缺测（上板任务超时或进程未退出） | 缺测（该批因板卡或运行环境异常停止） |" in report

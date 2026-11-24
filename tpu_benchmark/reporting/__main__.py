@@ -7,7 +7,6 @@ import json
 import math
 from pathlib import Path
 from statistics import median
-import tarfile
 from zoneinfo import ZoneInfo
 
 from ..catalog import definitions, workloads
@@ -66,13 +65,15 @@ SHAPE_NOTES = {
                   "按顺序取行（`ordered`）、随机取行（`scrambled`）或反复取少数常用行（`hot`）。",
 }
 BOARD_STATUS_NAMES = {
+    "batch_stopped": "该批因板卡或运行环境异常停止",
     "cmodel_gate_missing_or_failed": "模拟器检查缺失或未通过",
     "error": "执行异常",
-    "infrastructure_error": "设备环境中断",
+    "infrastructure_error": "板卡或运行环境异常",
     "interrupted_unindexed": "采集进程中断",
+    "mutated_input": "输入被改动",
     "unsupported": "后端不支持",
     "worker_exit_failed": "执行进程失败",
-    "wrong_output": "输出不符",
+    "wrong_output": "板卡输出不符",
 }
 
 
@@ -89,8 +90,8 @@ def inventory(cases):
     for case in cases.values():
         groups[case["family"]].append(case)
     lines = ["# 算子用例目录", "",
-             f"共 {len(cases)} 个用例。每个用例固定一组输入尺寸、数据类型和算子参数。"
-             "选好以后，把用例名传给 `--case`。可以按同一个用例名查板卡用时。"
+             f"共 {len(cases)} 个用例，按算子列出输入尺寸、数据类型和参数。"
+             "单独测试时，把用例名传给 `--case`。两种后端的板卡用时可按用例名查找。"
              "[测试结果](../EVALUATIONS.md) · [尺寸怎么选](../docs/DESIGN.md#输入尺寸怎么选)", "",
              "| 算子 | 用例数 |", "| --- | ---: |"]
     for family, group in groups.items():
@@ -173,16 +174,6 @@ def quantile(values, q):
     return sorted(values)[max(0, math.ceil(len(values) * q) - 1)]
 
 
-def backends_for(case, strategy, indexes):
-    """Backends with at least one attempt for this config, the registered one first."""
-    found = {key[3] for index in indexes for key in index
-             if key[0] == case["id"] and key[1] == strategy}
-    if not found:
-        return [case["model"]]
-    head = [case["model"]] if case["model"] in found else []
-    return head + sorted(found - {case["model"]})
-
-
 def measure(directory, cases, blocks):
     provenance = read(directory / "provenance.json")
     identity = provenance["sha256"]
@@ -195,10 +186,12 @@ def measure(directory, cases, blocks):
         raise ValueError("select distinct board blocks")
     cmodel = read_index(directory / "cmodel-index.json", "cmodel", cases)
     board = {}
+    pending = {}
     sampling = {}
-    for block in blocks:
-        index = read_index(directory / f"pcie-index-{block}.json", "pcie", cases, block)
+    for block in sorted(blocks):
         plan = read(directory / f"pcie-plan-{block}.json")
+        index_path = directory / f"pcie-index-{block}.json"
+        index = read_index(index_path, "pcie", cases, block) if index_path.is_file() else {}
         if plan.get("timing", "registered") != timing_profile:
             raise ValueError(f"timing profile differs in block {block}")
         # Plans predate the backend dimension: their tasks are (case, schedule, seed).
@@ -206,9 +199,11 @@ def measure(directory, cases, blocks):
                       for t in plan["tasks"]]
         if list(index) != registered[:len(index)]:
             raise ValueError(f"board index differs from its registered order in block {block}")
+        last = next(reversed(index.values()), {})
+        status = "batch_stopped" if last.get("status") == "infrastructure_error" else "pending"
+        pending[block] = dict.fromkeys(registered[len(index):], status)
         board[block] = index
         sampling[block] = plan["sampling"]
-    indexes = [cmodel, *board.values()]
     seeds = definitions()["seeds"]
     rows = []
     paired = []
@@ -217,7 +212,7 @@ def measure(directory, cases, blocks):
         per_backend = {}
         fixture_hashes = {}
         for strategy in case.get("schedules", ["default"]):
-            for backend in backends_for(case, strategy, indexes):
+            for backend in BACKEND_NAMES:
                 keys = [(case["id"], strategy, seed, backend) for seed in seeds]
                 functional = [good(cmodel.get(key), directory, identity, "cmodel", cases) for key in keys]
                 for seed, receipt in zip(seeds, functional, strict=True):
@@ -241,7 +236,11 @@ def measure(directory, cases, blocks):
                     observation["cmodel_max_nrmse"] = max(nrmse)
                 for block, items in board.items():
                     observation["pcie_statuses"][str(block)] = [
-                        items.get(key, {}).get("status", "untested") for key in keys]
+                        items[key]["status"] if key in items else pending[block].get(key, "untested")
+                        for key in keys]
+                    if any(items.get(key, {}).get("error") == "PCIe worker timed out or left a live descendant"
+                           for key in keys):
+                        observation["pcie_worker_timeout_or_cleanup_failure"] = True
                     timed = [good(items.get(key), directory, identity, "pcie", cases) for key in keys]
                     if not all(timed):
                         continue
@@ -327,6 +326,8 @@ def measure(directory, cases, blocks):
         "valid_board_timing_samples": sum(row.get("sample_count", 0) for row in rows),
         "invalidated_infrastructure_events": sum(row["status"] == "infrastructure_error"
                                                  for row in attempts),
+        "monitored_pcie_links": sorted({f"{row['pcie_link_speed'].capitalize()} {row['pcie_link_width']}"
+                                        for row in health if "pcie_link_speed" in row and "pcie_link_width" in row}),
         "monitored_clocks_mhz": sorted({int(row["tpu_clk"].removesuffix("M")) for row in health}),
         "monitored_temperatures_c": sorted({int(row["chip_temp"].removesuffix("C")) for row in health}),
     }
@@ -338,7 +339,8 @@ def measure(directory, cases, blocks):
         if len(counts) == 1:
             warmups, repeats = counts.pop()
             sample_counts[scope] = {"warmups": warmups, "repeats": repeats}
-    return {"identity_sha256": identity, "pcie_blocks": blocks, "coverage": coverage,
+    return {"identity_sha256": identity, "sdk": Path(provenance["identity"]["sdk"]).name,
+            "pcie_blocks": blocks, "coverage": coverage,
             "sampling": sample_counts,
             "backend_cases": {k: len(v) for k, v in backends.items()},
             "rows": rows, "paired_gemm": paired,
@@ -346,199 +348,124 @@ def measure(directory, cases, blocks):
 
 
 def _status(row):
-    """How far this config got, in words, over both the CModel and the board attempts."""
-    board = {status for group in row["pcie_statuses"].values() for status in group
-             if status != "untested"}
+    history = row["pcie_statuses"].values()
+    statuses = {status for group in history for status in group}
+    latest = next((group for group in reversed(history) if set(group) != {"untested"}), ())
+    notes = []
+    completed = max((group.count("passed") for group in history), default=0)
+    if completed:
+        notes.append(f"单批只完成 {completed}/{len(row['cmodel_statuses'])} 份输入")
+    failures = statuses - {"passed", "untested", "pending", "batch_stopped"}
+    for status in sorted(failures):
+        if status == "infrastructure_error" and row.get("pcie_worker_timeout_or_cleanup_failure"):
+            notes.append("上板任务超时或进程未退出")
+        else:
+            notes.append(BOARD_STATUS_NAMES.get(status, status))
+    if not failures and "batch_stopped" in latest:
+        notes.append(BOARD_STATUS_NAMES["batch_stopped"])
+    if notes:
+        return f"缺测（{'、'.join(notes)}）"
     model = set(row["cmodel_statuses"])
-    failed = sorted((board | model) - {"passed", "untested"})
-    notes = [BOARD_STATUS_NAMES.get(status, status) for status in failed]
-    if "median_us" in row:
-        label = "已实测"
-    elif model == {"passed"}:
-        label = "模拟器检查通过，待上板计时"
-    elif failed:
-        label = "编译/数值失败"
-    else:
-        label = "未测"
-    if not notes:
-        return label
-    return f"{label}（另有{'、'.join(notes)}）" if label == "已实测" else f"{label}（{'、'.join(notes)}）"
+    if model == {"passed"}:
+        return "待实板（本批尚未跑到）" if "pending" in latest else "待实板（尚未安排上板）"
+    if model - {"passed", "untested"}:
+        return "缺测（模拟器检查未通过）"
+    return "缺测（模拟器检查尚未完成）"
 
 
 def render(result):
-    """Show the recorded timing boundary with each operator configuration."""
+    """Show both backends for every configuration, including unfinished runs."""
     rows = result["rows"]
     coverage = result["coverage"]
-    measured = sum("median_us" in row for row in rows)
-    lines = [
-        "# BM1690E 逐算子用时", "",
-        f"{coverage['board_cases_measured_total']} 个用例有板卡用时。"
-        f"下表有 {measured} 条实测结果，共记录了 {coverage['valid_board_timing_samples']:,} 次运行的用时。",
-        "",
-        SCOPE_NOTES["resident"],
-        "",
-        SCOPE_NOTES["complete"] + "[计时方法](docs/DESIGN.md#计时方法)",
-    ]
-    wide_k = sum(row["schedule"] == "wide_k" and "median_us" in row for row in rows)
+    groups = {}
+    for row in rows:
+        group = groups.setdefault(row["family"], {})
+        backends = group.setdefault((row["case"], row["schedule"]), {})
+        backends[row["backend"]] = row
+    primary = [backends for group in groups.values() for (_, schedule), backends in group.items()
+               if schedule == "default"]
+    total = len(primary)
+    both = sum(all("median_us" in row for row in backends.values()) for backends in primary)
+    functional = sum(all(set(row["cmodel_statuses"]) == {"passed"} for row in backends.values())
+                     for backends in primary)
+    lines = ["# BM1690E 算子测试结果", ""]
+    if both == total:
+        lines.append(f"{total} 个用例均已用 TPU-Kernel 和 RV 在板卡上测量。")
+    else:
+        tk, rv = (result["backend_cases"].get(backend, 0) for backend in BACKEND_NAMES)
+        lines.append(f"共 {total} 个用例，每个都要测 TPU-Kernel 和 RV。"
+                     f"TPU-Kernel 已测 {tk}/{total}，RV 已测 {rv}/{total}，两边都完成的有 {both}/{total}。"
+                     "缺测原因见各用例的对应列。")
+    lines.extend(["", f"{functional}/{total} 个用例在两种后端都通过了 CModel 模拟器的正确性检查。"])
+    if coverage["board_dates"]:
+        dates = "、".join(coverage["board_dates"])
+        samples = coverage["valid_board_timing_samples"]
+        lines.extend(["", f"板卡测试日期为 {dates}，共记录 {samples:,} 次有效计时。"])
+        sdk = result["sdk"].removeprefix("ppl_v")
+        environment = [f"PPL {sdk}", *coverage["monitored_pcie_links"]]
+        environment.extend(f"{clock} MHz" for clock in coverage["monitored_clocks_mhz"])
+        lines.append("测试环境为 " + "、".join(environment) + "。")
+    scopes = {row["scope"] for row in rows}
+    for scope in sorted(scopes):
+        lines.extend(["", SCOPE_NOTES[scope]])
+        plan = result["sampling"].get(scope)
+        if plan:
+            lines[-1] += f"每份输入先预热 {plan['warmups']} 次，再记录 {plan['repeats']} 次用时。"
+    lines.extend(["", "两列使用相同的输入。两边同批测完时，表中采用双方都有结果的批次。"
+                  "[计时方法](docs/DESIGN.md#计时方法) · [用例目录](catalog/README.md)"])
+    wide_k = [backends for group in groups.values() for (_, schedule), backends in group.items()
+              if schedule == "wide_k"]
     if wide_k:
-        lines.extend(["", f"其中 {wide_k} 条是 GEMM 改用另一种分块大小后的结果。"
-                      "表中的“K 分块 256”表示沿累加方向每块处理 256 个位置，默认分块为 128。"])
-    for family, name in FAMILY_NAMES.items():
-        group = [row for row in rows if row["family"] == family]
-        if not group:
-            continue
-        lines.extend(["", f"## {family}", "", f"[{name} 的形状和精度](catalog/README.md#{family})", "",
-                      "| 用例名 | 实测用的后端 | 测了哪段时间 | 用时（毫秒） |",
-                      "| --- | --- | --- | ---: |"])
-        for row in group:
-            label = f"`{row['case']}`"
-            if row["schedule"] != "default":
-                label += f"（{SCHEDULE_NAMES[row['schedule']]}）"
-            latency = f"{row['median_us'] / 1000:.3f}" if "median_us" in row else _status(row)
-            lines.append(f"| {label} | {BACKEND_NAMES[row['backend']]} | "
-                         f"{SCOPE_NAMES[row['scope']]} | {latency} |")
-    return "\n".join(lines) + "\n"
-
-
-def render_paired(result):
-    """Show board attempts by case, matching measured blocks between backends."""
-    grouped = {}
-    for row in result["rows"]:
-        grouped.setdefault((row["family"], row["case"], row["schedule"]), {})[row["backend"]] = row
-    order = {family: index for index, family in enumerate(FAMILY_NAMES)}
-    sampled = [
-        (family, case, schedule, backends)
-        for (family, case, schedule), backends in grouped.items()
-        if len(backends) == 2 and any(
-            status != "untested"
-            for row in backends.values()
-            for statuses in row["pcie_statuses"].values()
-            for status in statuses
-        )
-    ]
-    sampled.sort(key=lambda item: (order[item[0]], item[1], item[2]))
-    lines = ["# BM1690E 双后端实板用时", ""]
-    if not sampled:
-        return "\n".join([*lines, "目前还没有双后端的板卡用时。", ""])
-
-    scopes = {row["scope"] for *_, backends in sampled for row in backends.values()}
+        lines.extend(["", f"GEMM 有 {len(wide_k)} 个用例各列出默认分块和“K 分块 256”两行。"
+                      "后者沿累加维度每块处理 256 个元素。"])
+        completed = sum(all("median_us" in row for row in backends.values()) for backends in wide_k)
+        if completed < len(wide_k):
+            lines[-1] += f"改用 256 分块的结果中，{completed}/{len(wide_k)} 行已测完两种后端。"
     mixed = len(scopes) > 1
     scope_head = " 测了哪段时间 |" if mixed else ""
     scope_rule = " --- |" if mixed else ""
-    table = [f"| 算子 | 用例名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
-             f"| --- | --- |{scope_rule} ---: | ---: |"]
-    compared_cases = set()
-    for family, case, schedule, backends in sampled:
-        tk, rv = (backends[name] for name in ("tpukernel", "rv"))
-        scope = tk["scope"]
-        tk_times, rv_times = (row.get("block_medians_us", {}) for row in (tk, rv))
-        blocks = tk_times.keys() & rv_times.keys()
-        if blocks and scope == rv["scope"]:
-            compared_cases.add(case)
-            tk_cell = f"{median(tk_times[block] for block in blocks) / 1000:.3f}"
-            rv_cell = f"{median(rv_times[block] for block in blocks) / 1000:.3f}"
-        elif tk_times and rv_times:
-            tk_cell = rv_cell = "待同批测量" if scope == rv["scope"] else "两边计入的时间不同"
-        else:
-            tk_cell, rv_cell = (_status(row) for row in (tk, rv))
-        config = f"[{case}](catalog/README.md#{family})"
-        if schedule != "default":
-            config += f"（{SCHEDULE_NAMES[schedule]}）"
-        scope_cell = f" {SCOPE_NAMES[scope]} |" if mixed else ""
-        table.append(f"| {FAMILY_NAMES[family]} | {config} |{scope_cell} {tk_cell} | {rv_cell} |")
-    if compared_cases:
-        lines.extend([f"{len(compared_cases)} 个用例有两种后端的实板用时。"
-                      "每组对照使用同一份输入，只比较两边在同一批测得的用时。", ""])
-    for scope in sorted(scopes):
-        lines.extend([SCOPE_NOTES[scope], ""])
-    plan = result.get("sampling", {}).get(next(iter(scopes))) if not mixed else None
-    if plan:
-        lines.extend([f"每份输入先跑 {plan['warmups']} 次预热，再记 {plan['repeats']} 次用时。"
-                      "每份输入的用时按长短排序后取中间值，再把两份输入的中间值取平均。", ""])
-    lines.extend(table)
+    for family, group in groups.items():
+        lines.extend(["", f"## {FAMILY_NAMES[family]}", "",
+                      f"[输入尺寸和数据类型](catalog/README.md#{family})", "",
+                      f"| 用例名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
+                      f"| --- |{scope_rule} ---: | ---: |"])
+        for (case, schedule), backends in group.items():
+            label = f"`{case}`"
+            if schedule != "default":
+                label += f"（{SCHEDULE_NAMES[schedule]}）"
+            tk, rv = (backends[backend] for backend in BACKEND_NAMES)
+            tk_times, rv_times = (row.get("block_medians_us", {}) for row in (tk, rv))
+            shared = tk_times.keys() & rv_times.keys()
+            cells = []
+            for row, times in ((tk, tk_times), (rv, rv_times)):
+                if shared:
+                    latency = median(times[block] for block in shared)
+                    cells.append(f"{latency / 1000:.3f}")
+                elif times:
+                    note = "（不同批次）" if tk_times and rv_times else ""
+                    cells.append(f"{row['median_us'] / 1000:.3f}{note}")
+                else:
+                    cells.append(_status(row))
+            scope_cell = f" {SCOPE_NAMES[tk['scope']]} |" if mixed else ""
+            lines.append(f"| {label} |{scope_cell} {' | '.join(cells)} |")
     return "\n".join(lines) + "\n"
 
 
-def render_release(current, history):
-    paired = render_paired(current).split("\n\n", 1)[1].strip()
-    historical = render(history).split("\n\n", 1)[1].strip().splitlines()
-    historical = [f"#{line}" if line.startswith("## ") else line for line in historical]
-    cases = {}
-    accepted = 0
-    for row in current["rows"]:
-        accepted += row["cmodel_statuses"].count("passed")
-        if row["schedule"] == "default" and all(s == "passed" for s in row["cmodel_statuses"]):
-            cases.setdefault(row["case"], set()).add(row["backend"])
-    dual_cases = sum(len(backends) == 2 for backends in cases.values())
-    all_cases = history["coverage"]["registered"]
-    board_cases = history["coverage"]["board_cases_measured_total"]
-    if board_cases == all_cases:
-        coverage = f"目录里的 {all_cases} 个用例都在 BM1690E 板卡上测过用时，至少有一种后端的结果。"
-        history_title = "所有用例的实板用时"
-    else:
-        coverage = f"下方的较早结果提供了 {board_cases} 个用例的板卡用时，目录共有 {all_cases} 个。"
-        history_title = "较早的实板用时"
-    lines = ["# BM1690E 算子测试结果", "",
-             coverage + "第一张表单独列出 TPU-Kernel 和 RV 使用相同输入时的对照。"
-             "全套用例的表里写明了当时测的是哪个后端。", "",
-             f"CModel 是模拟器。有 {dual_cases} 个用例在两种后端都通过了结果检查，"
-             f"含 GEMM 改分块的测试，共 {accepted} 次检查通过。", "",
-             "## 两种后端用同一份输入的对照", "", paired, "",
-             f"双后端测试共记录了 {current['coverage']['valid_board_timing_samples']:,} 次运行的用时。"
-             "[双后端测试记录](evidence/paired-receipts.tar.gz)", "",
-             f"## {history_title}", "", *historical, "",
-             "[较早的板卡测试记录](evidence/historical-receipts.tar.gz)", ""]
-    return "\n".join(lines)
-
-
-def archive(directory, output, blocks, cases):
-    """Keep raw numerical/timing receipts and the plans needed to recompute the tables."""
-    with tarfile.open(output, "x:gz") as tar:
-        tar.add(directory / "provenance.json", arcname="provenance.json")
-        for filename in ("board-recovery.json", "board-extension.json", "board-extension-recovery.json",
-                         "cmodel-comparison.json"):
-            metadata = directory / filename
-            if metadata.is_file():
-                tar.add(metadata, arcname=filename)
-        attempts = {}
-        for name in ("cmodel-index.json", *(f"pcie-index-{block}.json" for block in blocks)):
-            tar.add(directory / name, arcname=name)
-            for task in read(directory / name):
-                mode = "cmodel" if task["runtime"] == "cmodel" else f"pcie-{task['block']}"
-                path = attempt_path(directory, task["case"], task["schedule"], task["seed"],
-                                    entry_key(task, cases)[3], cases, mode)
-                attempts[path] = task["status"]
-        for block in blocks:
-            path = directory / f"pcie-plan-{block}.json"
-            tar.add(path, arcname=path.name)
-        modes = {"cmodel", *(f"pcie-{block}" for block in blocks)}
-        receipts = {p.parent for p in (directory / "runs").rglob("receipt.json") if p.parent.name in modes}
-        for path in sorted(attempts.keys() | receipts):
-            artifacts = ("kernel.c", "kernel.cpp", "kernel.h", "build.json", "command-epoch-audit.json")
-            if attempts.get(path) != "passed":
-                artifacts = ("stderr.log", "stdout.log")
-            for name in ("receipt.json", *artifacts):
-                artifact = path / name
-                if artifact.is_file():
-                    tar.add(artifact, arcname=artifact.relative_to(directory))
-
-
 def board_blocks(directory):
-    return sorted(int(path.stem.removeprefix("pcie-index-")) for path in directory.glob("pcie-index-*.json"))
+    # A block has a plan before the first worker writes an index entry.
+    return sorted({int(path.stem.rsplit("-", 1)[1])
+                   for pattern in ("pcie-plan-*.json", "pcie-index-*.json")
+                   for path in directory.glob(pattern)})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path)
-    parser.add_argument("--blocks", nargs="*", type=int, help="select board blocks; omit to read all indexed blocks")
+    parser.add_argument("--blocks", nargs="*", type=int, help="select board blocks; omit to read all blocks")
     format_group = parser.add_mutually_exclusive_group()
     format_group.add_argument("--json", action="store_true")
     format_group.add_argument("--catalog", action="store_true")
-    format_group.add_argument("--paired", action="store_true",
-                              help="render one table comparing both backends on the same inputs")
-    format_group.add_argument("--history", type=Path,
-                              help="combine the paired run with historical timing receipts")
-    parser.add_argument("--archive", type=Path)
+    format_group.add_argument("--paired", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     cases = workloads()
     if args.catalog:
@@ -546,19 +473,10 @@ def main():
         return
     if args.directory is None:
         parser.error("provide a run directory")
-    blocks = args.blocks
-    if blocks is None:
-        blocks = board_blocks(args.directory)
+    blocks = args.blocks if args.blocks is not None else board_blocks(args.directory)
     result = measure(args.directory, cases, blocks)
-    if args.archive:
-        archive(args.directory, args.archive, blocks, cases)
     if args.json:
         print(json.dumps(result, indent=2, allow_nan=False))
-    elif args.paired:
-        print(render_paired(result), end="")
-    elif args.history:
-        history = measure(args.history, cases, board_blocks(args.history))
-        print(render_release(result, history), end="")
     else:
         print(render(result), end="")
 
