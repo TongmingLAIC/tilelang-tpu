@@ -15,7 +15,8 @@ from tpu_benchmark.reporting.__main__ import board_blocks, measure, render
 
 def test_resume_does_not_accept_a_worker_receipt_without_controller_exit(tmp_path, monkeypatch):
     case = workloads()["gather_m128_d128_ordered"]
-    sampling = dict(resident_warmups=16, resident_repeats=64, complete_warmups=2, complete_repeats=7)
+    sampling = dict(resident_warmups=16, resident_repeats=64,
+                    complete_warmups=run.COMPLETE_WARMUPS, complete_repeats=run.COMPLETE_REPEATS)
     args = SimpleNamespace(out=tmp_path, runtime="pcie", block=7, resume=True, queue=tmp_path / "queue", **sampling)
     identity = {"test": "resume"}
     monkeypatch.setattr(run, "identity", lambda: identity)
@@ -64,7 +65,8 @@ def test_report_shows_the_reason_for_each_missing_backend(tmp_path):
     run.put(tmp_path / "provenance.json", {"identity": identity, "sha256": fingerprint})
     run.put(tmp_path / "cmodel-index.json", [])
     run.put(tmp_path / "pcie-plan-1.json", {
-        "sampling": dict(resident_warmups=16, resident_repeats=64, complete_warmups=2, complete_repeats=7),
+        "sampling": dict(resident_warmups=16, resident_repeats=64,
+                         complete_warmups=run.COMPLETE_WARMUPS, complete_repeats=run.COMPLETE_REPEATS),
         "timing": "call",
         "tasks": [[name, "default", seed, backend] for seed in (73, 2026) for backend in run.BACKENDS],
     })

@@ -6,7 +6,7 @@
 
 从仓库根目录运行命令。先构建 TileLang 和 TVM，并准备 BM1690E 的 PPL SDK。脚本默认从 `build-tpu` 加载构建。可用 `TILELANG_LIBRARY_PATH`、`TVM_LIBRARY_PATH` 和 `TVM_PYTHON_PATH` 选择已有构建，用 `BM1690E_PYTHON` 选择 Python 解释器。[构建指南](../README.md)
 
-下面的命令先用 CModel 核对全套用例的输出，再用板卡 0 测量用时。两步使用同一输出目录。使用同一张板卡的任务共用 `--queue` 指定的锁文件。
+下面的命令先用 CModel 核对全套用例的输出，再用板卡 0 测量用时。两步使用同一输出目录。使用同一张板卡的任务共用 `--queue` 指定的锁文件。[计时方法](docs/DESIGN.md#计时方法)
 
 ```bash
 export PPL_PROJECT_ROOT=/absolute/path/to/ppl-sdk
@@ -14,8 +14,8 @@ mkdir -p tpu_benchmark/.runs "$HOME/tmp/tilelang"
 bench_out=$(mktemp -d "$PWD/tpu_benchmark/.runs/bm1690e.XXXXXXXX")
 bench_queue="$HOME/tmp/tilelang/bm1690e_cooptimization_device0.lock"
 
-./tpu_benchmark/env.sh cmodel --backend both --out "$bench_out" --timeout 540
-./tpu_benchmark/env.sh pcie --backend both --out "$bench_out" --queue "$bench_queue" --timeout 540
+./tpu_benchmark/env.sh cmodel --backend both --timing call --out "$bench_out" --timeout 540
+./tpu_benchmark/env.sh pcie --backend both --timing call --out "$bench_out" --queue "$bench_queue" --timeout 540
 python3 -m tpu_benchmark.reporting "$bench_out"
 ```
 
@@ -25,7 +25,7 @@ python3 -m tpu_benchmark.reporting "$bench_out"
 
 ## 更新结果
 
-每批测完后，从本地输出目录更新同一份 `EVALUATIONS.md`。补测时可沿用同一构建的输出目录，汇总命令会读取其中的各批结果。换了编译器构建时，重新测全套用例，再更新结果页。
+每批测完后，从本地输出目录更新同一份 `EVALUATIONS.md`。同一构建和计时设置下的补测可以用原输出目录。换了构建或计时设置时，使用新的输出目录重测全套用例。
 
 ```bash
 python3 -m tpu_benchmark.reporting "$bench_out" > "$bench_out/EVALUATIONS.md" &&

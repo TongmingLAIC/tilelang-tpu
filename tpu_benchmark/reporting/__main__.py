@@ -398,20 +398,17 @@ def render(result):
                      "缺测原因见各用例的对应列。")
     lines.extend(["", f"{functional}/{total} 个用例在两种后端都通过了 CModel 模拟器的正确性检查。"])
     if coverage["board_dates"]:
-        dates = "、".join(coverage["board_dates"])
-        samples = coverage["valid_board_timing_samples"]
-        lines.extend(["", f"板卡测试日期为 {dates}，共记录 {samples:,} 次有效计时。"])
         sdk = result["sdk"].removeprefix("ppl_v")
         environment = [f"PPL {sdk}", *coverage["monitored_pcie_links"]]
         environment.extend(f"{clock} MHz" for clock in coverage["monitored_clocks_mhz"])
-        lines.append("测试环境为 " + "、".join(environment) + "。")
+        lines.extend(["", "测试环境为 " + "、".join(environment) + "。"])
     scopes = {row["scope"] for row in rows}
     for scope in sorted(scopes):
         lines.extend(["", SCOPE_NOTES[scope]])
         plan = result["sampling"].get(scope)
         if plan:
-            lines[-1] += f"每份输入先预热 {plan['warmups']} 次，再记录 {plan['repeats']} 次用时。"
-    lines.extend(["", "两列使用相同的输入。两边同批测完时，表中采用双方都有结果的批次。"
+            lines[-1] += f"每份输入先预热 {plan['warmups']} 次，再测 {plan['repeats']} 次并取中位数。"
+    lines.extend(["", "两个后端测同样的两份输入，每批把两份输入的用时取平均。表中采用两边都完成的批次。"
                   "[计时方法](docs/DESIGN.md#计时方法) · [用例目录](catalog/README.md)"])
     wide_k = [backends for group in groups.values() for (_, schedule), backends in group.items()
               if schedule == "wide_k"]

@@ -16,6 +16,8 @@ import time
 from ..catalog import CATALOG, DEFINITIONS, ROOT, WORKLOADS, definitions, workloads
 
 BACKENDS = ("tpukernel", "rv")
+COMPLETE_WARMUPS = 5
+COMPLETE_REPEATS = 15
 
 
 def selected_backends(case, requested):
@@ -411,8 +413,8 @@ def main():
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--resident-warmups", type=int, default=16)
     parser.add_argument("--resident-repeats", type=int, default=64)
-    parser.add_argument("--complete-warmups", type=int, default=2)
-    parser.add_argument("--complete-repeats", type=int, default=7)
+    parser.add_argument("--complete-warmups", type=int, default=COMPLETE_WARMUPS)
+    parser.add_argument("--complete-repeats", type=int, default=COMPLETE_REPEATS)
     args = parser.parse_args()
     args.timing = args.timing or ("call" if args.backend else "registered")
     all_cases = workloads()
