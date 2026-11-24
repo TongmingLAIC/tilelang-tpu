@@ -14,16 +14,59 @@ from ..catalog import definitions, workloads
 from . import FAMILY_NAMES
 
 
-# The two timing boundaries, named after what the clock covers.
-SCOPE_NAMES = {"resident": "输入在板上", "complete": "主机输入到输出"}
+SCOPE_NAMES = {"resident": "输入已在板上", "complete": "电脑输入到取回输出"}
 SCOPE_NOTES = {
-    "resident": "输入预先放在板上，从发起设备调用计到等待完成。",
-    "complete": "从给定的主机张量计到取回单个算子的输出，包含主机编排、模块装卸和传输。",
+    "resident": "输入已放在板卡上，从发出运行指令计到等待这一调用完成。",
+    "complete": "电脑上的输入已准备好，从调用算子计到取回结果。"
+                "用时包含板卡程序的加载和卸载、数据传输及电脑端处理。",
 }
 BACKEND_NAMES = {"tpukernel": "TPU-Kernel", "rv": "RV"}
-SCHEDULE_NAMES = {"default": "基线", "wide_k": "K256"}
+SCHEDULE_NAMES = {"default": "默认分块", "wide_k": "K 分块 256"}
+PRECISION_NAMES = {
+    "fp16": "FP16",
+    "bf16": "BF16",
+    "fp32": "FP32",
+    "bf16_state_fp32": "BF16 输入，FP32 状态",
+    "fp16_w4": "FP16 激活，4 位权重",
+}
+SHAPE_NOTES = {
+    "gemm": "`M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。",
+    "rmsnorm": "`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。",
+    "ffn": "`T` 是 token 数，`D` 是输入宽度，`I` 是中间层宽度。",
+    "gqa_prefill": "`Lq` 和 `Lk` 分别是查询和键值的序列长度。"
+                   "`Hq` 和 `Hkv` 是各自的头数，`D` 是每个头的宽度。"
+                   "`mask` 允许查询读取当前位置及更早位置（`causal_suffix`）或整个序列（`full`）。",
+    "paged_decode": "`lengths` 列出各请求缓存的 token 数，`P` 是每页容纳的 token 数，"
+                    "`pool_pages` 是缓存总页数。`Hq` 和 `Hkv` 分别是查询头数和键值头数，"
+                    "`D` 是每个头的宽度。页按顺序放置（`ordered`）或打乱位置（`scrambled`）。",
+    "gdn": "`B` 是请求数，`T` 是每个请求的 token 数。"
+           "`Hk` 和 `Hv` 分别是键头数和值头数，`Dk` 和 `Dv` 是对应的头宽度。",
+    "moe": "`T` 是 token 数，`D` 和 `I` 是输入和中间层宽度。"
+           "`E` 是专家总数，`K` 是每个 token 选择的专家数。"
+           "各 token 分散到多个专家（`balanced`），或集中到少数专家（`hot`）。",
+    "w4a16": "`M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。"
+             "沿 `K` 维每 `G` 个权重共用一组量化参数。",
+    "conv2d": "`B` 是图像数，`Ci` 和 `Co` 是输入和输出通道数。"
+              "`H`、`W` 是输入高宽，`R`、`S` 是卷积核高宽。"
+              "`stride`、`pad` 和 `groups` 分别表示步长、填充和分组数。",
+    "mla_decode": "`H` 是查询头数，`R` 和 `Dr` 分别是压缩分量和位置分量的宽度。"
+                  "`P` 是每页容纳的 token 数，`lengths` 列出各请求的缓存长度，"
+                  "`pool_pages` 是缓存总页数。`scale` 是注意力分数的缩放系数。"
+                  "页按顺序放置（`ordered`）或打乱位置（`scrambled`）。",
+    "csa_decode": "`H`、`D` 是注意力头数和头宽度，`Hi`、`Di` 是检索用的头数和头宽度。"
+                  "`C` 是压缩缓存行数，`S` 记录压缩比例，`K` 是要取的缓存行数，"
+                  "`W` 是局部窗口长度。全量检索（`full`）搜索整个缓存，"
+                  "部分检索（`reindex`）从 `A` 个候选中选取，复用（`reuse`）直接使用已有的行号。"
+                  "行号可以相邻（`clustered`）或均匀抽取（`uniform`）。",
+    "msa_prefill": "`Lq`、`Lk` 分别是查询和键值的序列长度，`Hq`、`Hkv` 是头数。"
+                   "`D` 和 `Di` 是注意力和检索的宽度，`S` 是每个块的 token 数，`K` 是选取的块数。",
+    "mhc": "`T` 是 token 数，`S` 是残差流条数，`D` 是每条流的宽度。",
+    "add_rmsnorm": "`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。",
+    "row_gather": "`R` 是总行数，`M` 是要取的行数，`D` 是每行的元素数。"
+                  "按顺序取行（`ordered`）、随机取行（`scrambled`）或反复取少数常用行（`hot`）。",
+}
 BOARD_STATUS_NAMES = {
-    "cmodel_gate_missing_or_failed": "CModel 验收缺失或失败",
+    "cmodel_gate_missing_or_failed": "模拟器检查缺失或未通过",
     "error": "执行异常",
     "infrastructure_error": "设备环境中断",
     "interrupted_unindexed": "采集进程中断",
@@ -42,29 +85,27 @@ def geometry(shape):
 
 
 def inventory(cases):
-    groups = definitions()["families"]
-    lines = ["# 工作负载目录", "", "运行时将表中的配置 ID 传给 `--case`。"
-             "登记的后端与计时起止点对应历史实板记录。用 `--backend both` 采集两后端的用时。"
-             "`--panel` 选用首轮的 113 个配置。"
-             "形状来源、原始 trace 轴和版本随配置登记。[配置清单](workloads.jsonl) · "
-             "[算子定义](definitions.json) · [逐算子用时](../EVALUATIONS.md)", "",
-             "| 算子 | 类型 / 用途 | 登记配置 | 首轮实板计划 |", "| --- | --- | ---: | ---: |"]
-    for family, spec in groups.items():
-        selected = [x for x in cases.values() if x["family"] == family]
-        lines.append(f"| [{FAMILY_NAMES[family]}](#{family}) | {spec['level']} / {spec['tier']} | "
-                     f"{len(selected)} | {sum(x['board_panel'] for x in selected)} |")
-    for family in groups:
-        lines.extend(["", f"## {family}", "",
-                      "| 配置 ID | 形状 | 精度 | 来源 | 登记后端 | 计时起止 | 首轮计划 |",
-                      "| --- | --- | --- | --- | --- | --- | --- |"])
-        for case in cases.values():
-            if case["family"] != family:
-                continue
-            origin = case["origin"]
-            source = origin.get("definition", origin.get("collection", origin["kind"]))
-            panel = "是" if case["board_panel"] else "补测"
-            lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {case['precision']} | "
-                         f"{source} | {BACKEND_NAMES[case['model']]} | {SCOPE_NAMES[case['scope']]} | {panel} |")
+    groups = {family: [] for family in definitions()["families"]}
+    for case in cases.values():
+        groups[case["family"]].append(case)
+    lines = ["# 算子用例目录", "",
+             f"共 {len(cases)} 个用例。每个用例固定一组输入尺寸、数据类型和算子参数。"
+             "选好以后，把用例名传给 `--case`。可以按同一个用例名查板卡用时。"
+             "[测试结果](../EVALUATIONS.md) · [尺寸怎么选](../docs/DESIGN.md#输入尺寸怎么选)", "",
+             "| 算子 | 用例数 |", "| --- | ---: |"]
+    for family, group in groups.items():
+        if group:
+            lines.append(f"| [{FAMILY_NAMES[family]}](#{family}) | {len(group)} |")
+    for family, group in groups.items():
+        if not group:
+            continue
+        lines.extend(["", f"## {family}", "", SHAPE_NOTES[family], "",
+                      "| 用例名 | 输入尺寸和参数 | 数据类型 |", "| --- | --- | --- |"])
+        for case in group:
+            precision = PRECISION_NAMES.get(case["precision"], case["precision"])
+            lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {precision} |")
+    lines.extend(["", "脚本读取 JSON 清单里的尺寸和参数。清单的 `origin` 字段保存了尺寸的出处。"
+                  "[用例数据](workloads.jsonl) · [输入和输出定义](definitions.json)"])
     return "\n".join(lines) + "\n"
 
 
@@ -314,7 +355,7 @@ def _status(row):
     if "median_us" in row:
         label = "已实测"
     elif model == {"passed"}:
-        label = "CModel 通过，待实测"
+        label = "模拟器检查通过，待上板计时"
     elif failed:
         label = "编译/数值失败"
     else:
@@ -331,21 +372,23 @@ def render(result):
     measured = sum("median_us" in row for row in rows)
     lines = [
         "# BM1690E 逐算子用时", "",
-        f"{coverage['board_cases_measured_total']} 个配置有实板用时，"
-        f"按后端与调度共 {measured} 条记录。"
-        f"原始计时样本共 {coverage['valid_board_timing_samples']:,} 个。",
+        f"{coverage['board_cases_measured_total']} 个用例有板卡用时。"
+        f"下表有 {measured} 条实测结果，共记录了 {coverage['valid_board_timing_samples']:,} 次运行的用时。",
         "",
-        "历史记录使用两种计时起止点。" + SCOPE_NOTES["resident"] + SCOPE_NOTES["complete"],
+        SCOPE_NOTES["resident"],
         "",
-        "同一配置沿用登记的计时起止点。旧表的横杠表示该配置只采了另一种起止点。"
-        "时延按毫秒给出。[计时方法](docs/DESIGN.md#计时方法)",
+        SCOPE_NOTES["complete"] + "[计时方法](docs/DESIGN.md#计时方法)",
     ]
+    wide_k = sum(row["schedule"] == "wide_k" and "median_us" in row for row in rows)
+    if wide_k:
+        lines.extend(["", f"其中 {wide_k} 条是 GEMM 改用另一种分块大小后的结果。"
+                      "表中的“K 分块 256”表示沿累加方向每块处理 256 个位置，默认分块为 128。"])
     for family, name in FAMILY_NAMES.items():
         group = [row for row in rows if row["family"] == family]
         if not group:
             continue
         lines.extend(["", f"## {family}", "", f"[{name} 的形状和精度](catalog/README.md#{family})", "",
-                      "| 配置 | 后端 | 计时起止 | 用时（毫秒） |",
+                      "| 用例名 | 实测用的后端 | 测了哪段时间 | 用时（毫秒） |",
                       "| --- | --- | --- | ---: |"])
         for row in group:
             label = f"`{row['case']}`"
@@ -374,42 +417,45 @@ def render_paired(result):
         )
     ]
     sampled.sort(key=lambda item: (order[item[0]], item[1], item[2]))
-    lines = ["# BM1690E 双后端用时", ""]
+    lines = ["# BM1690E 双后端实板用时", ""]
     if not sampled:
-        return "\n".join([*lines, "尚未采集双后端实板用时。", ""])
+        return "\n".join([*lines, "目前还没有双后端的板卡用时。", ""])
 
     scopes = {row["scope"] for *_, backends in sampled for row in backends.values()}
     mixed = len(scopes) > 1
-    for scope in sorted(scopes):
-        lines.append(SCOPE_NOTES[scope])
-    lines.append("")
-    plan = result.get("sampling", {}).get(next(iter(scopes))) if not mixed else None
-    if plan:
-        lines.append(f"每份输入预热 {plan['warmups']} 次、计时 {plan['repeats']} 次。"
-                     "将每份输入的读数排序后取中间值，再把两份输入的结果等权平均。")
-    lines.extend(["两后端使用同一配置与输入。数值来自两侧均完成的采集块。CModel 用于数值验收。", ""])
-
-    scope_head = " 计时起止 |" if mixed else ""
+    scope_head = " 测了哪段时间 |" if mixed else ""
     scope_rule = " --- |" if mixed else ""
-    lines.extend([f"| 算子 | 配置 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
-                  f"| --- | --- |{scope_rule} ---: | ---: |"])
+    table = [f"| 算子 | 用例名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
+             f"| --- | --- |{scope_rule} ---: | ---: |"]
+    compared_cases = set()
     for family, case, schedule, backends in sampled:
         tk, rv = (backends[name] for name in ("tpukernel", "rv"))
         scope = tk["scope"]
         tk_times, rv_times = (row.get("block_medians_us", {}) for row in (tk, rv))
         blocks = tk_times.keys() & rv_times.keys()
         if blocks and scope == rv["scope"]:
+            compared_cases.add(case)
             tk_cell = f"{median(tk_times[block] for block in blocks) / 1000:.3f}"
             rv_cell = f"{median(rv_times[block] for block in blocks) / 1000:.3f}"
         elif tk_times and rv_times:
-            tk_cell = rv_cell = "待同批次采集" if scope == rv["scope"] else "起止点不同"
+            tk_cell = rv_cell = "待同批测量" if scope == rv["scope"] else "两边计入的时间不同"
         else:
             tk_cell, rv_cell = (_status(row) for row in (tk, rv))
         config = f"[{case}](catalog/README.md#{family})"
         if schedule != "default":
             config += f"（{SCHEDULE_NAMES[schedule]}）"
         scope_cell = f" {SCOPE_NAMES[scope]} |" if mixed else ""
-        lines.append(f"| {FAMILY_NAMES[family]} | {config} |{scope_cell} {tk_cell} | {rv_cell} |")
+        table.append(f"| {FAMILY_NAMES[family]} | {config} |{scope_cell} {tk_cell} | {rv_cell} |")
+    if compared_cases:
+        lines.extend([f"{len(compared_cases)} 个用例有两种后端的实板用时。"
+                      "每组对照使用同一份输入，只比较两边在同一批测得的用时。", ""])
+    for scope in sorted(scopes):
+        lines.extend([SCOPE_NOTES[scope], ""])
+    plan = result.get("sampling", {}).get(next(iter(scopes))) if not mixed else None
+    if plan:
+        lines.extend([f"每份输入先跑 {plan['warmups']} 次预热，再记 {plan['repeats']} 次用时。"
+                      "每份输入的用时按长短排序后取中间值，再把两份输入的中间值取平均。", ""])
+    lines.extend(table)
     return "\n".join(lines) + "\n"
 
 
@@ -424,16 +470,24 @@ def render_release(current, history):
         if row["schedule"] == "default" and all(s == "passed" for s in row["cmodel_statuses"]):
             cases.setdefault(row["case"], set()).add(row["backend"])
     dual_cases = sum(len(backends) == 2 for backends in cases.values())
-    coverage = current["coverage"]
-    lines = ["# BM1690E 逐算子用时", "",
-             f"CModel 在两后端均通过的配置有 {dual_cases} 个，"
-             f"共通过 {accepted} 次数值验收（含额外的 GEMM 调度）。"
-             f"本轮实板采集覆盖 {coverage['board_cases_measured_total']} 个代表配置，"
-             f"共 {coverage['valid_board_timing_samples']:,} 个计时样本。"
-             "[双后端回执](evidence/paired-receipts.tar.gz)", "",
-             "## 双后端用时", "", paired, "",
-             "## 历史实板用时", "", *historical, "",
-             "[历史回执](evidence/historical-receipts.tar.gz)", ""]
+    all_cases = history["coverage"]["registered"]
+    board_cases = history["coverage"]["board_cases_measured_total"]
+    if board_cases == all_cases:
+        coverage = f"目录里的 {all_cases} 个用例都在 BM1690E 板卡上测过用时，至少有一种后端的结果。"
+        history_title = "所有用例的实板用时"
+    else:
+        coverage = f"下方的较早结果提供了 {board_cases} 个用例的板卡用时，目录共有 {all_cases} 个。"
+        history_title = "较早的实板用时"
+    lines = ["# BM1690E 算子测试结果", "",
+             coverage + "第一张表单独列出 TPU-Kernel 和 RV 使用相同输入时的对照。"
+             "全套用例的表里写明了当时测的是哪个后端。", "",
+             f"CModel 是模拟器。有 {dual_cases} 个用例在两种后端都通过了结果检查，"
+             f"含 GEMM 改分块的测试，共 {accepted} 次检查通过。", "",
+             "## 两种后端用同一份输入的对照", "", paired, "",
+             f"双后端测试共记录了 {current['coverage']['valid_board_timing_samples']:,} 次运行的用时。"
+             "[双后端测试记录](evidence/paired-receipts.tar.gz)", "",
+             f"## {history_title}", "", *historical, "",
+             "[较早的板卡测试记录](evidence/historical-receipts.tar.gz)", ""]
     return "\n".join(lines)
 
 
