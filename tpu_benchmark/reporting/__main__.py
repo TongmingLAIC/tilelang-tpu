@@ -373,6 +373,11 @@ def _status(row):
     return "缺测（模拟器检查尚未完成）"
 
 
+def _paired_blocks(backends):
+    tk, rv = (backends[name].get("block_medians_us", {}) for name in BACKEND_NAMES)
+    return tk.keys() & rv.keys()
+
+
 def render(result):
     """Show both backends for every configuration, including unfinished runs."""
     rows = result["rows"]
@@ -385,7 +390,7 @@ def render(result):
     primary = [backends for group in groups.values() for (_, schedule), backends in group.items()
                if schedule == "default"]
     total = len(primary)
-    both = sum(all("median_us" in row for row in backends.values()) for backends in primary)
+    both = sum(bool(_paired_blocks(backends)) for backends in primary)
     functional = sum(all(set(row["cmodel_statuses"]) == {"passed"} for row in backends.values())
                      for backends in primary)
     lines = ["# BM1690E 算子测试结果", ""]
@@ -394,8 +399,8 @@ def render(result):
     else:
         tk, rv = (result["backend_cases"].get(backend, 0) for backend in BACKEND_NAMES)
         lines.append(f"共 {total} 个用例，每个都要测 TPU-Kernel 和 RV。"
-                     f"TPU-Kernel 已测 {tk}/{total}，RV 已测 {rv}/{total}，两边都完成的有 {both}/{total}。"
-                     "缺测原因见各用例的对应列。")
+                     f"TPU-Kernel 已测 {tk}/{total}，RV 已测 {rv}/{total}，两边在同一批测完的有 {both}/{total}。"
+                     "表中标出缺测和分在不同批次的结果。")
     lines.extend(["", f"{functional}/{total} 个用例在两种后端都通过了 CModel 模拟器的正确性检查。"])
     if coverage["board_dates"]:
         sdk = result["sdk"].removeprefix("ppl_v")
@@ -415,9 +420,9 @@ def render(result):
     if wide_k:
         lines.extend(["", f"GEMM 有 {len(wide_k)} 个用例各列出默认分块和“K 分块 256”两行。"
                       "后者沿累加维度每块处理 256 个元素。"])
-        completed = sum(all("median_us" in row for row in backends.values()) for backends in wide_k)
+        completed = sum(bool(_paired_blocks(backends)) for backends in wide_k)
         if completed < len(wide_k):
-            lines[-1] += f"改用 256 分块的结果中，{completed}/{len(wide_k)} 行已测完两种后端。"
+            lines[-1] += f"改用 256 分块的结果中，{completed}/{len(wide_k)} 行在同一批测完两种后端。"
     mixed = len(scopes) > 1
     scope_head = " 测了哪段时间 |" if mixed else ""
     scope_rule = " --- |" if mixed else ""
@@ -432,7 +437,7 @@ def render(result):
                 label += f"（{SCHEDULE_NAMES[schedule]}）"
             tk, rv = (backends[backend] for backend in BACKEND_NAMES)
             tk_times, rv_times = (row.get("block_medians_us", {}) for row in (tk, rv))
-            shared = tk_times.keys() & rv_times.keys()
+            shared = _paired_blocks(backends)
             cells = []
             for row, times in ((tk, tk_times), (rv, rv_times)):
                 if shared:

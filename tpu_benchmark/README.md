@@ -25,7 +25,9 @@ python3 -m tpu_benchmark.reporting "$bench_out"
 
 ## 更新结果
 
-每批测完后，从本地输出目录更新同一份 `EVALUATIONS.md`。同一构建和计时设置下的补测可以用原输出目录。换了构建或计时设置时，使用新的输出目录重测全套用例。
+每批测完后，从本地输出目录更新同一份 `EVALUATIONS.md`。同一构建和计时设置下的补测可以用原输出目录。修改某个算子或其输入后，用新目录核对并重测受影响的用例，更新这些行和对应的代码版本。修改两种后端共用的编译构建或计时设置时，用新目录重测全套。
+
+整套测试完成后，可以直接生成结果页。
 
 ```bash
 python3 -m tpu_benchmark.reporting "$bench_out" > "$bench_out/EVALUATIONS.md" &&

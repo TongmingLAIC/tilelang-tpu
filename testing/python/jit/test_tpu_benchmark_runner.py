@@ -80,3 +80,20 @@ def test_report_shows_the_reason_for_each_missing_backend(tmp_path):
     report = render(measure(tmp_path, cases, [1]))
 
     assert f"| `{name}` | 缺测（上板任务超时或进程未退出） | 缺测（该批因板卡或运行环境异常停止） |" in report
+
+
+def test_report_requires_a_shared_batch_to_count_a_backend_pair():
+    name = "gemm_trace_m1_n4096_k4096"
+    rows = [dict(case=name, family="gemm", schedule=schedule, backend=backend,
+                 scope="complete", cmodel_statuses=["passed", "passed"],
+                 block_medians_us={block: 1000}, median_us=1000)
+            for schedule in ("default", "wide_k")
+            for block, backend in enumerate(run.BACKENDS, start=1)]
+    result = dict(rows=rows, coverage={"board_dates": []}, sampling={},
+                  backend_cases={backend: 1 for backend in run.BACKENDS})
+
+    report = render(result)
+
+    assert "两边在同一批测完的有 0/1" in report
+    assert "0/1 行在同一批测完两种后端" in report
+    assert f"| `{name}` | 1.000（不同批次） | 1.000（不同批次） |" in report
