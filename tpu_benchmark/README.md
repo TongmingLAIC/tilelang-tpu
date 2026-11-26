@@ -1,12 +1,12 @@
-# BM1690E 算子测试
+# BM1690E 算子基准
 
-本套测试包含 15 类算子、161 个用例。每个用例都需要在 TPU-Kernel 和 RV 上通过模拟器检查并完成板卡计时。结果页按用例列出两种后端的用时，未完成的地方标明原因。[实板结果](EVALUATIONS.md) · [用例目录](catalog/README.md) · [测试方法](docs/DESIGN.md)
+在同一张 BM1690E 板卡上比较 TileLang-TPU 的 TPU-Kernel 和 RV 后端。测试包括矩阵乘法、归一化、注意力、混合专家和量化计算。每个算子有多组输入尺寸和参数，例如矩阵乘法可以固定权重形状，改变输入行数来观察时延。[时延结果](EVALUATIONS.md) · [输入配置](catalog/README.md) · [测试设计](docs/DESIGN.md)
 
 ## 运行测试
 
-从仓库根目录运行命令。先构建 TileLang 和 TVM，并准备 BM1690E 的 PPL SDK。脚本默认从 `build-tpu` 加载构建。可用 `TILELANG_LIBRARY_PATH`、`TVM_LIBRARY_PATH` 和 `TVM_PYTHON_PATH` 选择已有构建，用 `BM1690E_PYTHON` 选择 Python 解释器。[构建指南](../README.md)
+从仓库根目录执行。先构建 TileLang 和 TVM，并将 `PPL_PROJECT_ROOT` 设为 BM1690E 的 PPL SDK 路径。脚本默认使用 `build-tpu`。已有构建可通过 `TILELANG_LIBRARY_PATH`、`TVM_LIBRARY_PATH` 和 `TVM_PYTHON_PATH` 指定。可用 `BM1690E_PYTHON` 指定安装了依赖的 Python 解释器。[构建指南](../README.md)
 
-下面的命令先用 CModel 核对全套用例的输出，再用板卡 0 测量用时。两步使用同一输出目录。使用同一张板卡的任务共用 `--queue` 指定的锁文件。[计时方法](docs/DESIGN.md#计时方法)
+第一条测试命令在 CModel 模拟器中检查输出，第二条在板卡 0 上计时。两条命令使用相同的输出目录。多项任务使用同一张板卡时，`--queue` 指向同一个锁文件。[正确性检查](docs/DESIGN.md#怎么核对结果) · [计时方法](docs/DESIGN.md#计时方法)
 
 ```bash
 export PPL_PROJECT_ROOT=/absolute/path/to/ppl-sdk
@@ -19,28 +19,24 @@ bench_queue="$HOME/tmp/tilelang/bm1690e_cooptimization_device0.lock"
 python3 -m tpu_benchmark.reporting "$bench_out"
 ```
 
-只测部分用例时，两条运行命令使用相同的 `--case` 或 `--family`。用例名可从目录查找，也可用 `python3 -m tpu_benchmark.run list --family w4a16` 列出一类用例。[用例目录](catalog/README.md)
+只测一组输入时，在两条测试命令中加上相同的 `--case`。例如，`--case gemm_trace_m1_n4096_k4096` 测试输入行数为 1、权重矩阵为 4096 × 4096 的 BF16 矩阵乘法。按算子运行可用 `--family gemm`。[配置名称](catalog/README.md#gemm)
 
-某批运行中断后，保留原来的代码、构建、输出目录和参数，追加 `--resume`。重测失败的板卡用例时，在同一目录内指定新的 `--block` 编号。模拟器检查失败时，用新的输出目录重测。
+## 更新结果页
 
-## 更新结果
-
-每批测完后，从本地输出目录更新同一份 `EVALUATIONS.md`。同一构建和计时设置下的补测可以用原输出目录。修改某个算子或其输入后，用新目录核对并重测受影响的用例，更新这些行和对应的代码版本。修改两种后端共用的编译构建或计时设置时，用新目录重测全套。
-
-整套测试完成后，可以直接生成结果页。
+全套测试完成后，可以把生成的表格写入结果页。只重测部分配置时，更新结果页中对应的行。更换编译构建或计时方法后，使用新的输出目录运行全套测试。
 
 ```bash
 python3 -m tpu_benchmark.reporting "$bench_out" > "$bench_out/EVALUATIONS.md" &&
     mv "$bench_out/EVALUATIONS.md" tpu_benchmark/EVALUATIONS.md
 ```
 
-逐次用时、日志和生成的程序都保存在本地 `.runs/` 下，由 Git 忽略。提交时保留结果页、算子代码、用例和测试工具。
+运行中断时，可以用原参数加 `--resume` 继续。需要重新执行失败的板卡测试时，用原输出目录并指定新的 `--block` 编号。CModel 检查失败时，修复后换新目录重跑。采样记录、日志和生成的程序保存在本地 `.runs/` 下，由 Git 忽略。
 
-## 查实现和用例
+## 查实现和输入配置
 
-每个算子的 TileLang 实现可以从 `operators/` 下的入口查到。同目录内的 PyTorch 代码提供核对输出用的参考实现。[算子入口](operators/__init__.py) · [参考实现](operators/reference.py)
+TileLang 算子与 PyTorch 参考实现都在 `operators/` 下。尺寸、数据类型和出处保存在输入清单中。[TileLang 算子](operators/__init__.py) · [PyTorch 参考](operators/reference.py) · [输入清单](catalog/workloads.jsonl)
 
-尺寸、数据类型和出处保存在用例清单中。修改清单后，用下面的命令更新用例目录。[用例清单](catalog/workloads.jsonl)
+修改输入清单后可重新生成配置页。
 
 ```bash
 python3 -m tpu_benchmark.reporting --catalog > tpu_benchmark/catalog/README.md

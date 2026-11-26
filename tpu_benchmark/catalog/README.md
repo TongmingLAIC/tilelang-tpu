@@ -1,30 +1,14 @@
-# 算子用例目录
+# 算子输入配置
 
-共 161 个用例，按算子列出输入尺寸、数据类型和参数。单独测试时，把用例名传给 `--case`。两种后端的板卡用时可按用例名查找。[测试结果](../EVALUATIONS.md) · [尺寸怎么选](../docs/DESIGN.md#输入尺寸怎么选)
+每行是一组输入尺寸、数据类型和算子参数。配置名与结果表中的名称相同，也可传给 `--case` 单独运行。[时延结果](../EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么选)
 
-| 算子 | 用例数 |
-| --- | ---: |
-| [GEMM](#gemm) | 20 |
-| [RMSNorm](#rmsnorm) | 16 |
-| [SwiGLU FFN](#ffn) | 7 |
-| [GQA prefill](#gqa_prefill) | 13 |
-| [Paged GQA decode](#paged_decode) | 14 |
-| [GDN](#gdn) | 12 |
-| [MoE](#moe) | 8 |
-| [W4A16](#w4a16) | 8 |
-| [Conv2D](#conv2d) | 9 |
-| [MLA decode](#mla_decode) | 8 |
-| [CSA-style decode](#csa_decode) | 9 |
-| [MSA-style prefill](#msa_prefill) | 7 |
-| [mHC mixing](#mhc) | 6 |
-| [Add + RMSNorm](#add_rmsnorm) | 12 |
-| [Row gather](#row_gather) | 12 |
+[矩阵乘法（GEMM）](#gemm) · [RMSNorm](#rmsnorm) · [SwiGLU 前馈网络](#ffn) · [GQA 预填充](#gqa_prefill) · [分页缓存 GQA 解码](#paged_decode) · [GDN 状态递推](#gdn) · [混合专家（MoE）](#moe) · [W4A16 量化矩阵乘法](#w4a16) · [二维卷积（Conv2D）](#conv2d) · [MLA 解码](#mla_decode) · [压缩缓存稀疏解码（CSA）](#csa_decode) · [分块稀疏注意力（MSA）](#msa_prefill) · [mHC 残差混合](#mhc) · [残差相加与 RMSNorm](#add_rmsnorm) · [按索引取行](#row_gather)
 
 ## gemm
 
 `M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `gemm_throughput` | M=256, N=4096, K=4096 | FP16 |
 | `gemm_tail` | M=33, N=4097, K=4103 | FP16 |
@@ -51,7 +35,7 @@
 
 `M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `rms_capacity_lo` | M=24, D=4080 | FP32 |
 | `rms_capacity_hi` | M=24, D=4096 | FP32 |
@@ -74,7 +58,7 @@
 
 `T` 是 token 数，`D` 是输入宽度，`I` 是中间层宽度。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `ffn_small` | T=16, D=1024, I=3072 | FP16 |
 | `ffn_prefill` | T=128, D=4096, I=12288 | BF16 |
@@ -86,9 +70,9 @@
 
 ## gqa_prefill
 
-`Lq` 和 `Lk` 分别是查询和键值的序列长度。`Hq` 和 `Hkv` 是各自的头数，`D` 是每个头的宽度。`mask` 允许查询读取当前位置及更早位置（`causal_suffix`）或整个序列（`full`）。
+预填充时对多个查询位置计算注意力。`Lq` 和 `Lk` 分别是查询和键值的序列长度。`Hq` 和 `Hkv` 是各自的头数，`D` 是每个头的宽度。`mask` 允许查询读取当前位置及更早位置（`causal_suffix`）或整个序列（`full`）。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `prefill_square` | Lq=256, Lk=256, Hq=32, Hkv=8, D=128, mask=causal_suffix | FP16 |
 | `prefill_prefix` | Lq=128, Lk=2048, Hq=32, Hkv=8, D=128, mask=causal_suffix | BF16 |
@@ -106,9 +90,9 @@
 
 ## paged_decode
 
-`lengths` 列出各请求缓存的 token 数，`P` 是每页容纳的 token 数，`pool_pages` 是缓存总页数。`Hq` 和 `Hkv` 分别是查询头数和键值头数，`D` 是每个头的宽度。页按顺序放置（`ordered`）或打乱位置（`scrambled`）。
+每个请求查询当前位置，键值按页保存。`lengths` 列出各请求缓存的 token 数，`P` 是每页的 token 数，`pool_pages` 是缓存总页数。`Hq` 和 `Hkv` 分别是查询头数和键值头数，`D` 是每个头的宽度。页按顺序放置（`ordered`）或打乱位置（`scrambled`）。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `decode_short` | Hq=32, Hkv=8, D=128, P=16, lengths=[512], locality=ordered | FP16 |
 | `decode_ragged` | Hq=32, Hkv=8, D=128, P=16, lengths=[63, 257, 1024, 2049], locality=scrambled | BF16 |
@@ -129,7 +113,7 @@
 
 `B` 是请求数，`T` 是每个请求的 token 数。`Hk` 和 `Hv` 分别是键头数和值头数，`Dk` 和 `Dv` 是对应的头宽度。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `gdn_prefill` | B=1, T=128, Hk=16, Hv=32, Dk=128, Dv=128 | FP32 |
 | `gdn_decode` | B=4, T=1, Hk=16, Hv=32, Dk=128, Dv=128 | BF16 输入，FP32 状态 |
@@ -148,7 +132,7 @@
 
 `T` 是 token 数，`D` 和 `I` 是输入和中间层宽度。`E` 是专家总数，`K` 是每个 token 选择的专家数。各 token 分散到多个专家（`balanced`），或集中到少数专家（`hot`）。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `moe_balanced` | T=128, D=1024, I=512, E=16, K=4, routing=balanced | FP16 |
 | `moe_decode` | T=8, D=2048, I=512, E=64, K=8, routing=balanced | BF16 |
@@ -163,7 +147,7 @@
 
 `M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。沿 `K` 维每 `G` 个权重共用一组量化参数。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `w4_decode` | M=1, N=4096, K=4096, G=128 | FP16 激活，4 位权重 |
 | `w4_prefill` | M=32, N=4096, K=4096, G=128 | FP16 激活，4 位权重 |
@@ -178,7 +162,7 @@
 
 `B` 是图像数，`Ci` 和 `Co` 是输入和输出通道数。`H`、`W` 是输入高宽，`R`、`S` 是卷积核高宽。`stride`、`pad` 和 `groups` 分别表示步长、填充和分组数。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `conv_stem` | B=1, Ci=3, Co=64, H=224, W=224, R=7, S=7, stride=2, pad=3, groups=1 | FP16 |
 | `conv_residual` | B=1, Ci=64, Co=64, H=56, W=56, R=3, S=3, stride=1, pad=1, groups=1 | BF16 |
@@ -194,7 +178,7 @@
 
 `H` 是查询头数，`R` 和 `Dr` 分别是压缩分量和位置分量的宽度。`P` 是每页容纳的 token 数，`lengths` 列出各请求的缓存长度，`pool_pages` 是缓存总页数。`scale` 是注意力分数的缩放系数。页按顺序放置（`ordered`）或打乱位置（`scrambled`）。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `mla_short` | H=16, R=512, Dr=64, P=16, lengths=[512], locality=ordered | BF16 |
 | `mla_ragged` | H=16, R=512, Dr=64, P=32, lengths=[127, 1025, 4097], locality=scrambled | BF16 |
@@ -207,9 +191,9 @@
 
 ## csa_decode
 
-`H`、`D` 是注意力头数和头宽度，`Hi`、`Di` 是检索用的头数和头宽度。`C` 是压缩缓存行数，`S` 记录压缩比例，`K` 是要取的缓存行数，`W` 是局部窗口长度。全量检索（`full`）搜索整个缓存，部分检索（`reindex`）从 `A` 个候选中选取，复用（`reuse`）直接使用已有的行号。行号可以相邻（`clustered`）或均匀抽取（`uniform`）。
+`H`、`D` 是注意力头数和头宽度，`Hi`、`Di` 是检索用的头数和头宽度。`C` 是压缩缓存行数，`S` 记录压缩比例，`K` 是要取的缓存行数，`W` 是局部窗口长度。全量检索（`full`）搜索整个缓存，部分检索（`reindex`）从 `A` 个候选中选取，复用（`reuse`）直接使用已有的行号。复用的行号可以相邻（`clustered`）或均匀抽取（`uniform`）。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `csa_full` | H=16, D=512, Hi=16, Di=128, C=2048, S=4, K=512, W=128, mode=full, locality=all, A=0 | BF16 |
 | `csa_reindex` | H=16, D=512, Hi=32, Di=128, C=8192, S=2, K=512, W=128, mode=reindex, locality=uniform, A=2048 | BF16 |
@@ -225,7 +209,7 @@
 
 `Lq`、`Lk` 分别是查询和键值的序列长度，`Hq`、`Hkv` 是头数。`D` 和 `Di` 是注意力和检索的宽度，`S` 是每个块的 token 数，`K` 是选取的块数。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `msa_boundary` | Lq=128, Lk=4096, Hq=16, Hkv=1, D=128, Di=64, S=128, K=16 | BF16 |
 | `msa_long` | Lq=129, Lk=16385, Hq=32, Hkv=2, D=128, Di=64, S=128, K=16 | BF16 |
@@ -237,9 +221,9 @@
 
 ## mhc
 
-`T` 是 token 数，`S` 是残差流条数，`D` 是每条流的宽度。
+`T` 是 token 数，`S` 是残差流条数，`D` 是每条流的宽度。残差混合矩阵的两个轴依次是输入流和输出流。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `mhc_decode` | T=1, D=5120, S=4 | BF16 |
 | `mhc_batch` | T=65, D=5120, S=4 | BF16 |
@@ -250,9 +234,9 @@
 
 ## add_rmsnorm
 
-`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。
+返回归一化结果和更新后的残差。`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `add_rmsnorm_trace_m1_d4096` | M=1, D=4096, epsilon=1e-05 | BF16 |
 | `add_rmsnorm_trace_m7_d4096` | M=7, D=4096, epsilon=1e-05 | BF16 |
@@ -271,7 +255,7 @@
 
 `R` 是总行数，`M` 是要取的行数，`D` 是每行的元素数。按顺序取行（`ordered`）、随机取行（`scrambled`）或反复取少数常用行（`hot`）。
 
-| 用例名 | 输入尺寸和参数 | 数据类型 |
+| 配置名 | 输入尺寸和参数 | 数据类型 |
 | --- | --- | --- |
 | `gather_m128_d128_ordered` | R=8192, M=128, D=128, locality=ordered | BF16 |
 | `gather_m128_d128_scrambled` | R=8192, M=128, D=128, locality=scrambled | BF16 |
@@ -286,4 +270,4 @@
 | `gather_m2048_d1024_scrambled` | R=8192, M=2048, D=1024, locality=scrambled | BF16 |
 | `gather_m2048_d1024_hot` | R=8192, M=2048, D=1024, locality=hot | BF16 |
 
-脚本读取 JSON 清单里的尺寸和参数。清单的 `origin` 字段保存了尺寸的出处。[用例数据](workloads.jsonl) · [输入和输出定义](definitions.json)
+尺寸和出处随输入清单保存。[输入清单](workloads.jsonl) · [输入和输出定义](definitions.json)

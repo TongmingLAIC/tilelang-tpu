@@ -122,8 +122,9 @@ def check_msa_local_block(engine):
     x["v"][:, 4:8].fill_(3)
     x["v"][:, 8:].fill_(5)
 
-    # The local block has the lowest score. The two earlier blocks tie.
-    for count, chosen, value in ((1, [2], 5.0), (2, [0, 2], 1.8)):
+    # The local block has the lowest score. Unused slots follow the selected IDs.
+    checks = ((1, [2], 5.0), (2, [0, 2], 1.8), (4, [0, 1, 2, -1], 21 / 9))
+    for count, chosen, value in checks:
         shape = dict(s, K=count)
         ids = torch.tensor(chosen, dtype=torch.int32).expand(s["Lq"], s["Hkv"], count)
         expected = torch.full_like(x["q"], value)

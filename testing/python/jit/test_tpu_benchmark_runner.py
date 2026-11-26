@@ -94,6 +94,6 @@ def test_report_requires_a_shared_batch_to_count_a_backend_pair():
 
     report = render(result)
 
-    assert "两边在同一批测完的有 0/1" in report
-    assert "0/1 行在同一批测完两种后端" in report
+    assert "尚未在同一批次测完两种后端的配置" in report
     assert f"| `{name}` | 1.000（不同批次） | 1.000（不同批次） |" in report
+    assert f"| `{name}`（K 分块 256） | 1.000（不同批次） | 1.000（不同批次） |" in report

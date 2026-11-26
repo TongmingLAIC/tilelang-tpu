@@ -13,11 +13,10 @@ from ..catalog import definitions, workloads
 from . import FAMILY_NAMES
 
 
-SCOPE_NAMES = {"resident": "输入已在板上", "complete": "电脑输入到取回输出"}
+SCOPE_NAMES = {"resident": "设备执行", "complete": "完整调用"}
 SCOPE_NOTES = {
-    "resident": "输入已放在板卡上，从发出运行指令计到等待这一调用完成。",
-    "complete": "电脑上的输入已准备好，从调用算子计到取回结果。"
-                "用时包含板卡程序的加载和卸载、数据传输及电脑端处理。",
+    "resident": "设备执行时间从发出运行指令计到调用完成，输入已在设备内存中。",
+    "complete": "计时从主机发起调用开始，到主机收到输出为止。",
 }
 BACKEND_NAMES = {"tpukernel": "TPU-Kernel", "rv": "RV"}
 SCHEDULE_NAMES = {"default": "默认分块", "wide_k": "K 分块 256"}
@@ -32,10 +31,10 @@ SHAPE_NOTES = {
     "gemm": "`M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。",
     "rmsnorm": "`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。",
     "ffn": "`T` 是 token 数，`D` 是输入宽度，`I` 是中间层宽度。",
-    "gqa_prefill": "`Lq` 和 `Lk` 分别是查询和键值的序列长度。"
+    "gqa_prefill": "预填充时对多个查询位置计算注意力。`Lq` 和 `Lk` 分别是查询和键值的序列长度。"
                    "`Hq` 和 `Hkv` 是各自的头数，`D` 是每个头的宽度。"
                    "`mask` 允许查询读取当前位置及更早位置（`causal_suffix`）或整个序列（`full`）。",
-    "paged_decode": "`lengths` 列出各请求缓存的 token 数，`P` 是每页容纳的 token 数，"
+    "paged_decode": "每个请求查询当前位置，键值按页保存。`lengths` 列出各请求缓存的 token 数，`P` 是每页的 token 数，"
                     "`pool_pages` 是缓存总页数。`Hq` 和 `Hkv` 分别是查询头数和键值头数，"
                     "`D` 是每个头的宽度。页按顺序放置（`ordered`）或打乱位置（`scrambled`）。",
     "gdn": "`B` 是请求数，`T` 是每个请求的 token 数。"
@@ -56,11 +55,13 @@ SHAPE_NOTES = {
                   "`C` 是压缩缓存行数，`S` 记录压缩比例，`K` 是要取的缓存行数，"
                   "`W` 是局部窗口长度。全量检索（`full`）搜索整个缓存，"
                   "部分检索（`reindex`）从 `A` 个候选中选取，复用（`reuse`）直接使用已有的行号。"
-                  "行号可以相邻（`clustered`）或均匀抽取（`uniform`）。",
+                  "复用的行号可以相邻（`clustered`）或均匀抽取（`uniform`）。",
     "msa_prefill": "`Lq`、`Lk` 分别是查询和键值的序列长度，`Hq`、`Hkv` 是头数。"
                    "`D` 和 `Di` 是注意力和检索的宽度，`S` 是每个块的 token 数，`K` 是选取的块数。",
-    "mhc": "`T` 是 token 数，`S` 是残差流条数，`D` 是每条流的宽度。",
-    "add_rmsnorm": "`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。",
+    "mhc": "`T` 是 token 数，`S` 是残差流条数，`D` 是每条流的宽度。"
+           "残差混合矩阵的两个轴依次是输入流和输出流。",
+    "add_rmsnorm": "返回归一化结果和更新后的残差。`M` 是行数，`D` 是每行的元素数，"
+                   "`epsilon` 是归一化时防止除零的小常数。",
     "row_gather": "`R` 是总行数，`M` 是要取的行数，`D` 是每行的元素数。"
                   "按顺序取行（`ordered`）、随机取行（`scrambled`）或反复取少数常用行（`hot`）。",
 }
@@ -89,24 +90,19 @@ def inventory(cases):
     groups = {family: [] for family in definitions()["families"]}
     for case in cases.values():
         groups[case["family"]].append(case)
-    lines = ["# 算子用例目录", "",
-             f"共 {len(cases)} 个用例，按算子列出输入尺寸、数据类型和参数。"
-             "单独测试时，把用例名传给 `--case`。两种后端的板卡用时可按用例名查找。"
-             "[测试结果](../EVALUATIONS.md) · [尺寸怎么选](../docs/DESIGN.md#输入尺寸怎么选)", "",
-             "| 算子 | 用例数 |", "| --- | ---: |"]
-    for family, group in groups.items():
-        if group:
-            lines.append(f"| [{FAMILY_NAMES[family]}](#{family}) | {len(group)} |")
+    lines = ["# 算子输入配置", "",
+             "每行是一组输入尺寸、数据类型和算子参数。配置名与结果表中的名称相同，也可传给 `--case` 单独运行。"
+             "[时延结果](../EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么选)", "",
+             " · ".join(f"[{FAMILY_NAMES[family]}](#{family})" for family, group in groups.items() if group)]
     for family, group in groups.items():
         if not group:
             continue
         lines.extend(["", f"## {family}", "", SHAPE_NOTES[family], "",
-                      "| 用例名 | 输入尺寸和参数 | 数据类型 |", "| --- | --- | --- |"])
+                      "| 配置名 | 输入尺寸和参数 | 数据类型 |", "| --- | --- | --- |"])
         for case in group:
             precision = PRECISION_NAMES.get(case["precision"], case["precision"])
             lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {precision} |")
-    lines.extend(["", "脚本读取 JSON 清单里的尺寸和参数。清单的 `origin` 字段保存了尺寸的出处。"
-                  "[用例数据](workloads.jsonl) · [输入和输出定义](definitions.json)"])
+    lines.extend(["", "尺寸和出处随输入清单保存。[输入清单](workloads.jsonl) · [输入和输出定义](definitions.json)"])
     return "\n".join(lines) + "\n"
 
 
@@ -367,7 +363,7 @@ def _status(row):
         return f"缺测（{'、'.join(notes)}）"
     model = set(row["cmodel_statuses"])
     if model == {"passed"}:
-        return "待实板（本批尚未跑到）" if "pending" in latest else "待实板（尚未安排上板）"
+        return "等待实板计时" if "pending" in latest else "尚未上板"
     if model - {"passed", "untested"}:
         return "缺测（模拟器检查未通过）"
     return "缺测（模拟器检查尚未完成）"
@@ -387,49 +383,29 @@ def render(result):
         group = groups.setdefault(row["family"], {})
         backends = group.setdefault((row["case"], row["schedule"]), {})
         backends[row["backend"]] = row
-    primary = [backends for group in groups.values() for (_, schedule), backends in group.items()
-               if schedule == "default"]
-    total = len(primary)
-    both = sum(bool(_paired_blocks(backends)) for backends in primary)
-    functional = sum(all(set(row["cmodel_statuses"]) == {"passed"} for row in backends.values())
-                     for backends in primary)
-    lines = ["# BM1690E 算子测试结果", ""]
-    if both == total:
-        lines.append(f"{total} 个用例均已用 TPU-Kernel 和 RV 在板卡上测量。")
-    else:
-        tk, rv = (result["backend_cases"].get(backend, 0) for backend in BACKEND_NAMES)
-        lines.append(f"共 {total} 个用例，每个都要测 TPU-Kernel 和 RV。"
-                     f"TPU-Kernel 已测 {tk}/{total}，RV 已测 {rv}/{total}，两边在同一批测完的有 {both}/{total}。"
-                     "表中标出缺测和分在不同批次的结果。")
-    lines.extend(["", f"{functional}/{total} 个用例在两种后端都通过了 CModel 模拟器的正确性检查。"])
+    lines = ["# BM1690E 算子时延", "",
+             "每行是一组输入尺寸、数据类型和算子参数，列出 TileLang-TPU 两种后端在相同输入下的实板用时。"
+             "[输入配置](catalog/README.md) · [计时方法](docs/DESIGN.md#计时方法)"]
     if coverage["board_dates"]:
         sdk = result["sdk"].removeprefix("ppl_v")
-        environment = [f"PPL {sdk}", *coverage["monitored_pcie_links"]]
-        environment.extend(f"{clock} MHz" for clock in coverage["monitored_clocks_mhz"])
+        environment = [f"PPL SDK {sdk}"]
+        environment.extend(f"PCIe {link}" for link in coverage["monitored_pcie_links"])
+        environment.extend(f"TPU 主频 {clock} MHz" for clock in coverage["monitored_clocks_mhz"])
         lines.extend(["", "测试环境为 " + "、".join(environment) + "。"])
     scopes = {row["scope"] for row in rows}
     for scope in sorted(scopes):
         lines.extend(["", SCOPE_NOTES[scope]])
-        plan = result["sampling"].get(scope)
-        if plan:
-            lines[-1] += f"每份输入先预热 {plan['warmups']} 次，再测 {plan['repeats']} 次并取中位数。"
-    lines.extend(["", "两个后端测同样的两份输入，每批把两份输入的用时取平均。表中采用两边都完成的批次。"
-                  "[计时方法](docs/DESIGN.md#计时方法) · [用例目录](catalog/README.md)"])
-    wide_k = [backends for group in groups.values() for (_, schedule), backends in group.items()
-              if schedule == "wide_k"]
-    if wide_k:
-        lines.extend(["", f"GEMM 有 {len(wide_k)} 个用例各列出默认分块和“K 分块 256”两行。"
-                      "后者沿累加维度每块处理 256 个元素。"])
-        completed = sum(bool(_paired_blocks(backends)) for backends in wide_k)
-        if completed < len(wide_k):
-            lines[-1] += f"改用 256 分块的结果中，{completed}/{len(wide_k)} 行在同一批测完两种后端。"
+    if any(not _paired_blocks(backends) for group in groups.values() for backends in group.values()):
+        lines.extend(["", "尚未在同一批次测完两种后端的配置，见表中的状态说明。"])
     mixed = len(scopes) > 1
-    scope_head = " 测了哪段时间 |" if mixed else ""
+    scope_head = " 计时范围 |" if mixed else ""
     scope_rule = " --- |" if mixed else ""
     for family, group in groups.items():
         lines.extend(["", f"## {FAMILY_NAMES[family]}", "",
-                      f"[输入尺寸和数据类型](catalog/README.md#{family})", "",
-                      f"| 用例名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
+                      f"[输入尺寸和数据类型](catalog/README.md#{family})"])
+        if any(schedule == "wide_k" for _, schedule in group):
+            lines.extend(["", "部分矩阵尺寸测了两种分块。标有“K 分块 256”的配置，每块累加 256 项，其对应的默认配置每块累加 128 项。"])
+        lines.extend(["", f"| 配置名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
                       f"| --- |{scope_rule} ---: | ---: |"])
         for (case, schedule), backends in group.items():
             label = f"`{case}`"
