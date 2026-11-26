@@ -125,9 +125,14 @@ def fixtures(family, case, version, seed):
         return x
     if family == "mhc":
         t, d, count = (s[key] for key in ("T", "D", "S"))
-        a, r = uniform((t, count), 0, 1), uniform((t, count, count), 0, 1)
+        a = uniform((t, count), 0, 1)
+        r = uniform((t, count, count), 0, 1).exp()
+        # Form H_res before the timed call using the paper's Sinkhorn iterations.
+        for _ in range(20):
+            r = r / r.sum(-2, keepdim=True)
+            r = r / r.sum(-1, keepdim=True)
         return {"x": rand(t, count, d), "u": rand(t, d), "a": a / a.sum(-1, keepdim=True),
-                "r": r / r.sum(-1, keepdim=True), "b": uniform((t, count), 0, 1)}
+                "r": r, "b": uniform((t, count), 0, 1)}
     raise ValueError(family)
 
 
@@ -244,7 +249,9 @@ def reference(family, s, x):
             for g in range(hkv):
                 scores = x["ki"][:length].double() @ x["qi"][i, g].double()
                 maxima = [float(scores[j:min(j + block, length)].max()) for j in range(0, length, block)]
-                order = sorted(range(len(maxima)), key=lambda j: (-maxima[j], j))[:limit]
+                local = (length - 1) // block
+                earlier = sorted(range(local), key=lambda j: (-maxima[j], j))
+                order = [local, *earlier[:limit - 1]]
                 indices[i, g, :len(order)] = torch.tensor(order, dtype=torch.int32)
                 keep = [j for j in range(length) if j // block in order]
                 hs = slice(g * group, (g + 1) * group)

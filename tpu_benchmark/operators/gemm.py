@@ -1,8 +1,9 @@
 """GEMM: ``Y = A @ B`` with FP32 accumulation.
 
 Inputs ``a`` (M, K) and ``b`` (K, N); output ``y`` (M, N) in the registered precision.
-One launch covers as many K tiles as fit ``K_TILES_PER_LAUNCH``, so a long K is split
-into several launches and the host crops the padded tails of M, N and K.
+The device accumulates all K tiles for each output tile in one launch. The host
+pads the inputs, splits independent batches and output rows or columns to bound
+tile products per launch, then crops the padded output.
 """
 import torch
 import tilelang.language as T

@@ -1,8 +1,8 @@
 """CSA-style sparse decode.
 
 Three selection modes share one attention over a compressed cache. ``full`` scores
-every candidate row, ``reindex`` scores a candidate subset, and ``reuse`` takes an
-already-sorted ID vector and skips scoring entirely. Scores accumulate the positive
+every candidate row, ``reindex`` scores a candidate subset, and ``reuse`` takes
+the supplied IDs in their input order. Scores accumulate the positive
 part of each index head's inner product, weighted per head, and ties resolve to the
 lower row ID. Selected rows are concatenated with the local window before attention.
 """

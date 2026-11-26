@@ -1,14 +1,13 @@
 """MSA-style sparse prefill.
 
-For every query and KV group the host takes the maximum index-score of each visible
-block, keeps the top-k blocks by score with ties going to the lower block ID, and then
-runs attention over the selected tokens only. Block selection is restricted to the
-``Lk - Lq + i + 1`` visible tokens, so a change to a future token cannot alter an
-earlier query's output. Queries are submitted in rows of eight to bound host work.
+For every query and KV group the host reserves one slot for the block containing the
+query, then ranks other visible blocks by their maximum index score. Ties go to the
+lower block ID. Output indices list the query block first. Attention uses only the
+selected tokens among the ``Lk - Lq + i + 1`` visible positions. Queries are submitted
+in rows of eight to bound host work.
 """
 import torch
 
-from . import common
 from .attention import attend
 from .common import topk
 from .gemm import gemm
@@ -29,10 +28,12 @@ def run(engine, s, x):
             selections = []
             for i in range(start, end):
                 count = lk - lq + i + 1
-                blocks = score[i, :count].split(block)
-                best = topk(torch.stack([values.max() for values in blocks]), s["K"])
+                block_scores = torch.stack([values.max() for values in score[i, :count].split(block)])
+                # The last visible block contains the query and occupies one slot.
+                earlier = topk(block_scores[:-1], s["K"] - 1)
+                best = torch.cat((earlier.new_tensor([len(block_scores) - 1]), earlier))
                 indices[i, g, :len(best)] = best.int()
-                # Preserve token order in the independent reference.
+                # Keep selected tokens in sequence order for attention.
                 tokens = torch.cat([torch.arange(j * block, min((j + 1) * block, count))
                                     for j in best.sort().values.tolist()])
                 selections.append(tokens)

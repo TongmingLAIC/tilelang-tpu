@@ -6,11 +6,9 @@ each group product through GEMM accumulation. TPU-Kernel has no accumulating
 right-transpose GEMM instruction, so it computes each group product in FP32 and
 adds it to the output tile in a separate device operation.
 
-TPU-Kernel also bounds the commands issued per dispatch, which splits a wide
-projection into several launches. Every registered W4A16 config uses the
-one-launch resident scope, so those configs compile on TPU-Kernel but cannot be
-timed there as registered; a TPU-Kernel measurement needs the full-host-call
-scope or a narrower N. RV is the measured backend for this operator.
+TPU-Kernel applies a tighter command budget and can split wide projections along
+N. The full-call benchmark times the launches and host-side preparation and
+assembly for both backends.
 """
 import torch
 import tilelang.language as T

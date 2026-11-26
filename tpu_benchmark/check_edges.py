@@ -15,6 +15,8 @@ DIAGNOSTICS = {
     "csa": ("csa_decode", "bf16", dict(H=4, D=16, Hi=3, Di=16, C=17, S=2, K=4, W=4,
                                     mode="reindex", locality="uniform", A=10)),
     "msa": ("msa_prefill", "bf16", dict(Lq=4, Lk=13, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
+    "msa_local": ("msa_prefill", "bf16", dict(Lq=1, Lk=9, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
+    "mhc": ("mhc", "bf16", dict(T=3, D=33, S=4)),
     "packed": ("w4a16", "fp16_w4", dict(M=5, N=23, K=35, G=32)),
 }
 
@@ -25,7 +27,7 @@ def case(name):
     return shape, fixtures(family, row, "edge-v1", 73)
 
 
-def check_rv(engine):
+def check_indexing(engine):
     s, x = case("packed")
     original = run_operator(engine, "w4a16", s, x)["y"]
     x["packed"][:, -1] ^= 240
@@ -42,7 +44,7 @@ def check_rv(engine):
     return ["odd_packed_k_tail", "gather_repeated_and_invalid_rows"]
 
 
-def check_tpukernel(engine):
+def check_state_and_attention(engine):
     passed = []
     s, x = case("gdn")
     whole = run_operator(engine, "gdn", s, x)
@@ -99,6 +101,38 @@ def check_tpukernel(engine):
     return passed
 
 
+def check_msa_local_block(engine):
+    s, x = case("msa_local")
+    x["qi"].fill_(1)
+    x["ki"][:8].fill_(1)
+    x["ki"][8:].zero_()
+    x["q"].zero_()
+    x["v"][:, :4].fill_(1)
+    x["v"][:, 4:8].fill_(3)
+    x["v"][:, 8:].fill_(5)
+
+    # The local block has the lowest score. The two earlier blocks tie.
+    for count, chosen, value in ((1, [2], 5.0), (2, [2, 0], 1.8)):
+        shape = dict(s, K=count)
+        ids = torch.tensor(chosen, dtype=torch.int32).expand(s["Lq"], s["Hkv"], count)
+        expected = torch.full_like(x["q"], value)
+        for output in (run_operator(engine, "msa_prefill", shape, x), reference("msa_prefill", shape, x)):
+            torch.testing.assert_close(output["indices"], ids, rtol=0, atol=0)
+            torch.testing.assert_close(output["o"], expected, rtol=0.03, atol=0.008)
+
+
+def check_mhc_coefficients(engine):
+    s, x = case("mhc")
+    ones = torch.ones((s["T"], s["S"]), dtype=torch.float32)
+    assert (x["r"] >= 0).all()
+    torch.testing.assert_close(x["r"].sum(dim=-1), ones, rtol=0, atol=1e-6)
+    torch.testing.assert_close(x["r"].sum(dim=-2), ones, rtol=0, atol=1e-6)
+    actual = run_operator(engine, "mhc", s, x)
+    expected = reference("mhc", s, x)
+    for name in expected:
+        torch.testing.assert_close(actual[name], expected[name], rtol=0.03, atol=0.008)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("rv", "tpukernel"))
@@ -106,7 +140,9 @@ def main():
     require_private_cmodel()
     torch.set_num_threads(1)
     engine = Engine("cmodel", args.backend)
-    passed = check_rv(engine) if args.backend == "rv" else check_tpukernel(engine)
+    check_msa_local_block(engine)
+    check_mhc_coefficients(engine)
+    passed = ["msa_local_block", "mhc_coefficients", *check_indexing(engine), *check_state_and_attention(engine)]
     print("EDGE_RESULT " + json.dumps({"model": args.backend, "passed": passed,
                                        "sources": engine.source_hashes()}))
 
