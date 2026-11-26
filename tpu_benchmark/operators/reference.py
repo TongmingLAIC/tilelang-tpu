@@ -117,22 +117,28 @@ def fixtures(family, case, version, seed):
         h, d, hi, di, c, k, w = (s[key] for key in ("H", "D", "Hi", "Di", "C", "K", "W"))
         x = {"q": rand(h, d), "cache": rand(c, d), "local": rand(w, d)}
         if s["mode"] == "reuse":
-            ids = (np.arange(k) + rng.integers(c)) % c if s["locality"] == "clustered" else rng.choice(c, k, replace=False)
+            if s["locality"] == "clustered":
+                ids = np.arange(k) + rng.integers(c - k + 1)
+            else:
+                ids = np.sort(rng.choice(c, k, replace=False))
         else:
             ids = np.arange(c) if s["mode"] == "full" else rng.choice(c, s["A"], replace=False)
             x.update(qi=rand(hi, di), ki=rand(c, di), weight=uniform((hi,), 0.5, 1.5))
         x["ids"] = torch.as_tensor(ids, dtype=torch.int32)
+        x["sink"] = uniform((h,), -0.5, 0.5)
         return x
     if family == "mhc":
         t, d, count = (s[key] for key in ("T", "D", "S"))
-        a = uniform((t, count), 0, 1)
-        r = uniform((t, count, count), 0, 1).exp()
-        # Form H_res before the timed call using the paper's Sinkhorn iterations.
-        for _ in range(20):
-            r = r / r.sum(-2, keepdim=True)
-            r = r / r.sum(-1, keepdim=True)
-        return {"x": rand(t, count, d), "u": rand(t, d), "a": a / a.sum(-1, keepdim=True),
-                "r": r, "b": uniform((t, count), 0, 1)}
+        eps = 1e-6
+        a = uniform((t, count), -1, 1).sigmoid() + eps
+        r = uniform((t, count, count), -1, 1).softmax(dim=-1) + eps
+        # DeepSeek's Sinkhorn normalization, performed before timing.
+        r = r / (r.sum(dim=-2, keepdim=True) + eps)
+        for _ in range(19):
+            r = r / (r.sum(dim=-1, keepdim=True) + eps)
+            r = r / (r.sum(dim=-2, keepdim=True) + eps)
+        return {"x": rand(t, count, d), "u": rand(t, d), "a": a,
+                "r": r, "b": 2 * uniform((t, count), -1, 1).sigmoid()}
     raise ValueError(family)
 
 
@@ -159,12 +165,15 @@ def _gather_pages(x, pool, i, length):
 def reference(family, s, x):
     if family == "gemm":
         return {"y": (x["a"].double() @ x["b"].double()).to(x["a"].dtype)}
-    if family in {"rmsnorm", "add_rmsnorm"}:
+    if family == "rmsnorm":
         a = x["x"].double()
-        if family == "add_rmsnorm":
-            a = a + x["residual"].double()
         denominator = (a.square().mean(-1, keepdim=True) + s.get("epsilon", 1e-6)).sqrt()
         return {"y": (a * x["w"].double() / denominator).to(x["x"].dtype)}
+    if family == "add_rmsnorm":
+        residual = x["x"].float() + x["residual"].float()
+        normalized = F.rms_norm(residual, (s["D"],), x["w"].float(), s.get("epsilon", 1e-6))
+        dtype = x["x"].dtype
+        return {"y": normalized.to(dtype), "residual_out": residual.to(dtype)}
     if family == "row_gather":
         return {"y": torch.stack([x["table"][row] for row in x["indices"].tolist()])}
     if family == "ffn":
@@ -235,9 +244,12 @@ def reference(family, s, x):
         ids = x["ids"].tolist()
         if s["mode"] != "reuse":
             score = (x["ki"].double() @ x["qi"].double().T).clamp_min(0) @ x["weight"].double()
-            ids = sorted(ids, key=lambda i: (-float(score[i]), i))[:s["K"]]
-        kv = torch.cat((x["cache"][ids], x["local"]))
-        return {"o": _attention(x["q"], kv, kv, s["D"] ** -0.5),
+            picked = sorted(ids, key=lambda i: (-float(score[i]), i))[:s["K"]]
+            ids = sorted(picked)
+        kv = torch.cat((x["local"], x["cache"][ids])).double()
+        scores = (x["q"].double() @ kv.T) * s["D"] ** -0.5
+        log_denominator = torch.logaddexp(scores.logsumexp(-1, keepdim=True), x["sink"].double()[:, None])
+        return {"o": ((scores - log_denominator).exp() @ kv).to(x["q"].dtype),
                 "indices": torch.tensor(ids, dtype=torch.int32)}
     if family == "msa_prefill":
         lq, lk, hkv, block, limit = (s[key] for key in ("Lq", "Lk", "Hkv", "S", "K"))
@@ -251,14 +263,15 @@ def reference(family, s, x):
                 maxima = [float(scores[j:min(j + block, length)].max()) for j in range(0, length, block)]
                 local = (length - 1) // block
                 earlier = sorted(range(local), key=lambda j: (-maxima[j], j))
-                order = [local, *earlier[:limit - 1]]
+                order = sorted([local, *earlier[:limit - 1]])
                 indices[i, g, :len(order)] = torch.tensor(order, dtype=torch.int32)
                 keep = [j for j in range(length) if j // block in order]
                 hs = slice(g * group, (g + 1) * group)
                 o[hs, i] = _attention(x["q"][hs, i], x["k"][g, keep], x["v"][g, keep], s["D"] ** -0.5)
         return {"o": o, "indices": indices}
     if family == "mhc":
-        src, a, r, b, u = (x[key].double() for key in ("x", "a", "r", "b", "u"))
-        return {"z": torch.einsum("ts,tsd->td", a, src).bfloat16(),
-                "y": (torch.einsum("tij,tjd->tid", r, src) + b.unsqueeze(-1) * u.unsqueeze(1)).bfloat16()}
+        src, a, r, b, u = (x[key].float() for key in ("x", "a", "r", "b", "u"))
+        pre = (a[..., None] * src).sum(dim=1)
+        streams = torch.einsum("tio,tid->tod", r, src)
+        return {"z": pre.bfloat16(), "y": (streams + b[..., None] * u[:, None]).bfloat16()}
     raise ValueError(family)

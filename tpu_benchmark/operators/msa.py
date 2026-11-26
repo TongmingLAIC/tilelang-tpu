@@ -2,9 +2,9 @@
 
 For every query and KV group the host reserves one slot for the block containing the
 query, then ranks other visible blocks by their maximum index score. Ties go to the
-lower block ID. Output indices list the query block first. Attention uses only the
-selected tokens among the ``Lk - Lq + i + 1`` visible positions. Queries are submitted
-in rows of eight to bound host work.
+lower block ID. The selected block IDs are returned in ascending order, as in
+MiniMax's sparse selector. Attention uses only the selected tokens among the
+``Lk - Lq + i + 1`` visible positions.
 """
 import torch
 
@@ -31,11 +31,10 @@ def run(engine, s, x):
                 block_scores = torch.stack([values.max() for values in score[i, :count].split(block)])
                 # The last visible block contains the query and occupies one slot.
                 earlier = topk(block_scores[:-1], s["K"] - 1)
-                best = torch.cat((earlier.new_tensor([len(block_scores) - 1]), earlier))
+                best = torch.cat((earlier.new_tensor([len(block_scores) - 1]), earlier)).sort().values
                 indices[i, g, :len(best)] = best.int()
-                # Keep selected tokens in sequence order for attention.
                 tokens = torch.cat([torch.arange(j * block, min((j + 1) * block, count))
-                                    for j in best.sort().values.tolist()])
+                                    for j in best.tolist()])
                 selections.append(tokens)
             token_rows = torch.nn.utils.rnn.pad_sequence(selections, batch_first=True, padding_value=-1)
             valid = token_rows[:, None, :] >= 0

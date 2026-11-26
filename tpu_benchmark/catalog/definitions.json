@@ -318,7 +318,8 @@
         "ids": "candidate_count int32",
         "qi": "Hi Di when_searched",
         "ki": "C Di when_searched",
-        "weight": "Hi fp32 when_searched"
+        "weight": "Hi fp32 when_searched",
+        "sink": "H fp32"
       },
       "outputs": {
         "o": "H D",
@@ -399,7 +400,8 @@
         "w": "D"
       },
       "outputs": {
-        "y": "M D"
+        "y": "M D",
+        "residual_out": "M D"
       },
       "optional_axes": [
         "epsilon"

@@ -1,6 +1,7 @@
 """Isolated device-backed tests for operator semantics beyond random inputs."""
 import argparse
 import json
+from math import log
 
 import torch
 from tilelang.jit.tpu_cmodel import require_private_cmodel
@@ -17,6 +18,7 @@ DIAGNOSTICS = {
     "msa": ("msa_prefill", "bf16", dict(Lq=4, Lk=13, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
     "msa_local": ("msa_prefill", "bf16", dict(Lq=1, Lk=9, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
     "mhc": ("mhc", "bf16", dict(T=3, D=33, S=4)),
+    "add_rmsnorm": ("add_rmsnorm", "bf16", dict(M=3, D=35, epsilon=1e-5)),
     "packed": ("w4a16", "fp16_w4", dict(M=5, N=23, K=35, G=32)),
 }
 
@@ -81,11 +83,20 @@ def check_state_and_attention(engine):
 
     s, x = case("csa")
     x["qi"].zero_()
+    x["q"].zero_()
+    x["cache"].fill_(1)
+    x["local"].fill_(1)
+    x["sink"] = torch.full((s["H"],), log(s["K"] + s["W"]))
     actual = run_operator(engine, "csa_decode", s, x)
     expected = reference("csa_decode", s, x)
     torch.testing.assert_close(actual["indices"], x["ids"].sort().values[:s["K"]])
     torch.testing.assert_close(actual["o"], expected["o"], rtol=0.03, atol=0.008)
-    passed.append("csa_unsorted_candidate_ties")
+    torch.testing.assert_close(actual["o"], torch.full_like(actual["o"], 0.5), rtol=0.03, atol=0.008)
+    x["qi"][:, 0] = 1
+    x["ki"][:, 0] = torch.arange(s["C"])
+    ranked = run_operator(engine, "csa_decode", s, x)
+    torch.testing.assert_close(ranked["indices"], x["ids"].sort().values[-s["K"]:])
+    passed.append("csa_sink_and_position_order")
 
     s, x = case("msa")
     earlier = run_operator(engine, "msa_prefill", s, x)
@@ -112,7 +123,7 @@ def check_msa_local_block(engine):
     x["v"][:, 8:].fill_(5)
 
     # The local block has the lowest score. The two earlier blocks tie.
-    for count, chosen, value in ((1, [2], 5.0), (2, [2, 0], 1.8)):
+    for count, chosen, value in ((1, [2], 5.0), (2, [0, 2], 1.8)):
         shape = dict(s, K=count)
         ids = torch.tensor(chosen, dtype=torch.int32).expand(s["Lq"], s["Hkv"], count)
         expected = torch.full_like(x["q"], value)
@@ -125,12 +136,29 @@ def check_mhc_coefficients(engine):
     s, x = case("mhc")
     ones = torch.ones((s["T"], s["S"]), dtype=torch.float32)
     assert (x["r"] >= 0).all()
-    torch.testing.assert_close(x["r"].sum(dim=-1), ones, rtol=0, atol=1e-6)
-    torch.testing.assert_close(x["r"].sum(dim=-2), ones, rtol=0, atol=1e-6)
+    torch.testing.assert_close(x["r"].sum(dim=-1), ones, rtol=0, atol=2e-6)
+    torch.testing.assert_close(x["r"].sum(dim=-2), ones, rtol=0, atol=2e-6)
     actual = run_operator(engine, "mhc", s, x)
     expected = reference("mhc", s, x)
     for name in expected:
         torch.testing.assert_close(actual[name], expected[name], rtol=0.03, atol=0.008)
+    # A nonsymmetric permutation sends input stream j to output stream j + 1.
+    permutation = torch.eye(s["S"]).roll(1, dims=1)
+    x["r"] = permutation.expand(s["T"], -1, -1).contiguous()
+    x["b"].zero_()
+    expected = x["x"].roll(1, dims=1)
+    actual = run_operator(engine, "mhc", s, x)
+    torch.testing.assert_close(actual["y"], expected, rtol=0, atol=0)
+    torch.testing.assert_close(reference("mhc", s, x)["y"], expected, rtol=0, atol=0)
+
+
+def check_add_rmsnorm(engine):
+    s, x = case("add_rmsnorm")
+    residual = x["x"].float() + x["residual"].float()
+    expected = torch.nn.functional.rms_norm(residual, (s["D"],), x["w"].float(), s["epsilon"])
+    actual = run_operator(engine, "add_rmsnorm", s, x)
+    torch.testing.assert_close(actual["y"], expected.bfloat16(), rtol=0.03, atol=0.008)
+    torch.testing.assert_close(actual["residual_out"], residual.bfloat16(), rtol=0, atol=0)
 
 
 def main():
@@ -142,7 +170,9 @@ def main():
     engine = Engine("cmodel", args.backend)
     check_msa_local_block(engine)
     check_mhc_coefficients(engine)
-    passed = ["msa_local_block", "mhc_coefficients", *check_indexing(engine), *check_state_and_attention(engine)]
+    check_add_rmsnorm(engine)
+    passed = ["msa_local_block", "mhc_coefficients", "add_rmsnorm_outputs",
+              *check_indexing(engine), *check_state_and_attention(engine)]
     print("EDGE_RESULT " + json.dumps({"model": args.backend, "passed": passed,
                                        "sources": engine.source_hashes()}))
 

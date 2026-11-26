@@ -1,8 +1,8 @@
 """RMSNorm and fused Add + RMSNorm.
 
-Both reduce and scale in FP32. ``add_rmsnorm`` first adds the residual in FP32 and
-returns the normalised sum only, as the interface specifies. The row count is split
-so that one launch stays inside the on-chip row budget.
+Both reduce and scale in FP32. ``add_rmsnorm`` returns the normalized result and
+the updated residual, which is the FP32 sum cast to the input dtype. Row groups
+bound the number of tiles issued in one launch.
 """
 import torch
 import tilelang.language as T
@@ -13,7 +13,7 @@ from .common import pad, round_tile
 
 def rmsnorm(rows, width, chunk, dtype, norm_width, epsilon, add_residual=False):
     @T.macro
-    def compute(X, R, W, Y):
+    def compute(X, R, W, Y, ResidualOut):
         with T.Kernel(rows, is_cpu=True) as (row,):
             raw = T.alloc_shared((1, chunk), dtype)
             x = T.alloc_shared((1, chunk), "float32")
@@ -31,6 +31,8 @@ def rmsnorm(rows, width, chunk, dtype, norm_width, epsilon, add_residual=False):
                     T.ppl_copy(R[row, column * chunk], raw)
                     T.ppl_copy(raw, w)
                     T.ppl_add(x, x, w)
+                    T.ppl_copy(x, raw)
+                    T.ppl_copy(raw, ResidualOut[row, column * chunk])
                 T.ppl_mul(square, x, x)
                 T.ppl_reduce_sum(square, partial, dim=1)
                 T.ppl_add(total, total, partial)
@@ -54,36 +56,37 @@ def rmsnorm(rows, width, chunk, dtype, norm_width, epsilon, add_residual=False):
     if add_residual:
         @T.prim_func
         def kernel(X: T.Tensor((rows, width), dtype), R: T.Tensor((rows, width), dtype),
-                   W: T.Tensor((1, width), dtype), Y: T.Tensor((rows, width), dtype)):
-            compute(X, R, W, Y)
+                   W: T.Tensor((1, width), dtype), Y: T.Tensor((rows, width), dtype),
+                   ResidualOut: T.Tensor((rows, width), dtype)):
+            compute(X, R, W, Y, ResidualOut)
     else:
         @T.prim_func
         def kernel(X: T.Tensor((rows, width), dtype), W: T.Tensor((1, width), dtype),
                    Y: T.Tensor((rows, width), dtype)):
-            compute(X, X, W, Y)
+            compute(X, X, W, Y, Y)
     return kernel
 
 
-def norm(engine, x, w, epsilon, residual=None):
-    rows, width = x.shape
+def run(engine, s, x):
+    values, residual = x["x"], x.get("residual")
+    rows, width = values.shape
     chunk = min(256, round_tile(width, 16))
     padded = round_tile(width, chunk)
     row_step = max(1, 2048 // (padded // chunk))
-    out = torch.empty((rows, padded), dtype=x.dtype)
-    weight = pad(w.reshape(1, -1), 1, padded)
+    outputs = {"y": torch.empty((rows, padded), dtype=values.dtype)}
+    if residual is not None:
+        outputs["residual_out"] = torch.empty_like(outputs["y"])
+    weight = pad(x["w"].reshape(1, -1), 1, padded)
+    epsilon = s.get("epsilon", 1e-6)
     for start in range(0, rows, row_step):
         stop = min(rows, start + row_step)
         count = stop - start
-        inputs = [pad(x[start:stop], count, padded)]
+        inputs = [pad(values[start:stop], count, padded)]
         if residual is not None:
             inputs.append(pad(residual[start:stop], count, padded))
-        args = (count, padded, chunk, common.TYPE_NAMES[x.dtype], width, epsilon, residual is not None)
-        engine.launch("rmsnorm", args, (*inputs, weight), (out[start:stop],))
-    return out[:, :width].contiguous()
-
-
-def run(engine, s, x):
-    return {"y": norm(engine, x["x"], x["w"], s.get("epsilon", 1e-6), x.get("residual"))}
+        args = (count, padded, chunk, common.TYPE_NAMES[values.dtype], width, epsilon, residual is not None)
+        engine.launch("rmsnorm", args, (*inputs, weight), tuple(out[start:stop] for out in outputs.values()))
+    return {name: out[:, :width].contiguous() for name, out in outputs.items()}
 
 
 common.PROGRAMS["rmsnorm"] = rmsnorm
