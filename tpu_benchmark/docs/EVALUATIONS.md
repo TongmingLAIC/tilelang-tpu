@@ -1,6 +1,6 @@
 # BM1690E 算子时延
 
-每行是一组输入尺寸、数据类型和算子参数，列出 TileLang-TPU 两种后端在相同输入下的实板用时。[输入配置](catalog/README.md) · [计时方法](docs/DESIGN.md#计时方法)
+每行是一组输入尺寸、数据类型和算子参数，列出 TileLang-TPU 两种后端在相同输入下的实板用时。[输入配置](../catalog/README.md) · [计时方法](DESIGN.md#计时方法)
 
 测试环境为 PPL SDK 1.7.206-gd6c3deaa-20260730、PCIe Gen5 x8、TPU 主频 1000 MHz。
 
@@ -8,7 +8,7 @@
 
 ## 矩阵乘法（GEMM）
 
-[输入尺寸和数据类型](catalog/README.md#gemm)
+[输入尺寸和数据类型](../catalog/README.md#gemm)
 
 部分矩阵尺寸测了两种分块。标有“K 分块 256”的配置，每块累加 256 项，其对应的默认配置每块累加 128 项。
 
@@ -41,7 +41,7 @@
 
 ## RMSNorm
 
-[输入尺寸和数据类型](catalog/README.md#rmsnorm)
+[输入尺寸和数据类型](../catalog/README.md#rmsnorm)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -64,7 +64,7 @@
 
 ## SwiGLU 前馈网络
 
-[输入尺寸和数据类型](catalog/README.md#ffn)
+[输入尺寸和数据类型](../catalog/README.md#ffn)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -78,7 +78,7 @@
 
 ## GQA 预填充
 
-[输入尺寸和数据类型](catalog/README.md#gqa_prefill)
+[输入尺寸和数据类型](../catalog/README.md#gqa_prefill)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -98,7 +98,7 @@
 
 ## 分页缓存 GQA 解码
 
-[输入尺寸和数据类型](catalog/README.md#paged_decode)
+[输入尺寸和数据类型](../catalog/README.md#paged_decode)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -119,7 +119,7 @@
 
 ## GDN 状态递推
 
-[输入尺寸和数据类型](catalog/README.md#gdn)
+[输入尺寸和数据类型](../catalog/README.md#gdn)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -138,7 +138,7 @@
 
 ## 混合专家（MoE）
 
-[输入尺寸和数据类型](catalog/README.md#moe)
+[输入尺寸和数据类型](../catalog/README.md#moe)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -153,7 +153,7 @@
 
 ## W4A16 量化矩阵乘法
 
-[输入尺寸和数据类型](catalog/README.md#w4a16)
+[输入尺寸和数据类型](../catalog/README.md#w4a16)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -168,7 +168,7 @@
 
 ## 二维卷积（Conv2D）
 
-[输入尺寸和数据类型](catalog/README.md#conv2d)
+[输入尺寸和数据类型](../catalog/README.md#conv2d)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -184,7 +184,7 @@
 
 ## MLA 解码
 
-[输入尺寸和数据类型](catalog/README.md#mla_decode)
+[输入尺寸和数据类型](../catalog/README.md#mla_decode)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -199,7 +199,7 @@
 
 ## 压缩缓存稀疏解码（CSA）
 
-[输入尺寸和数据类型](catalog/README.md#csa_decode)
+[输入尺寸和数据类型](../catalog/README.md#csa_decode)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -215,7 +215,7 @@
 
 ## 分块稀疏注意力（MSA）
 
-[输入尺寸和数据类型](catalog/README.md#msa_prefill)
+[输入尺寸和数据类型](../catalog/README.md#msa_prefill)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -229,7 +229,7 @@
 
 ## mHC 残差混合
 
-[输入尺寸和数据类型](catalog/README.md#mhc)
+[输入尺寸和数据类型](../catalog/README.md#mhc)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -242,7 +242,7 @@
 
 ## 残差相加与 RMSNorm
 
-[输入尺寸和数据类型](catalog/README.md#add_rmsnorm)
+[输入尺寸和数据类型](../catalog/README.md#add_rmsnorm)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |
@@ -261,7 +261,7 @@
 
 ## 按索引取行
 
-[输入尺寸和数据类型](catalog/README.md#row_gather)
+[输入尺寸和数据类型](../catalog/README.md#row_gather)
 
 | 配置名 | TPU-Kernel（毫秒） | RV（毫秒） |
 | --- | ---: | ---: |

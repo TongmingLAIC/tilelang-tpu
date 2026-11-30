@@ -1,6 +1,6 @@
 # BM1690E 算子基准
 
-在同一张 BM1690E 板卡上比较 TileLang-TPU 的 TPU-Kernel 和 RV 后端。测试包括矩阵乘法、归一化、注意力、混合专家和量化计算。每个算子有多组输入尺寸和参数，例如矩阵乘法可以固定权重形状，改变输入行数来观察时延。[时延结果](EVALUATIONS.md) · [输入配置](catalog/README.md) · [测试设计](docs/DESIGN.md)
+在同一张 BM1690E 板卡上比较 TileLang-TPU 的 TPU-Kernel 和 RV 后端。测试包括矩阵乘法、归一化、注意力、混合专家和量化计算。每个算子有多组输入尺寸和参数，例如矩阵乘法可以固定权重形状，改变输入行数来观察时延。[时延结果](docs/EVALUATIONS.md) · [输入配置](catalog/README.md) · [测试设计](docs/DESIGN.md)
 
 ## 运行测试
 
@@ -27,14 +27,14 @@ python3 -m tpu_benchmark.reporting "$bench_out"
 
 ```bash
 python3 -m tpu_benchmark.reporting "$bench_out" > "$bench_out/EVALUATIONS.md" &&
-    mv "$bench_out/EVALUATIONS.md" tpu_benchmark/EVALUATIONS.md
+    mv "$bench_out/EVALUATIONS.md" tpu_benchmark/docs/EVALUATIONS.md
 ```
 
 运行中断时，可以用原参数加 `--resume` 继续。需要重新执行失败的板卡测试时，用原输出目录并指定新的 `--block` 编号。CModel 检查失败时，修复后换新目录重跑。采样记录、日志和生成的程序保存在本地 `.runs/` 下，由 Git 忽略。
 
 ## 查实现和输入配置
 
-TileLang 算子与 PyTorch 参考实现都在 `operators/` 下。尺寸、数据类型和出处保存在输入清单中。[TileLang 算子](operators/__init__.py) · [PyTorch 参考](operators/reference.py) · [输入清单](catalog/workloads.jsonl)
+TileLang-TPU 算子与 PyTorch 参考实现都在 `operators/` 下。尺寸、数据类型和出处保存在输入清单中。[TileLang-TPU 算子](operators/__init__.py) · [PyTorch 参考](operators/reference.py) · [输入清单](catalog/workloads.jsonl)
 
 修改输入清单后可重新生成配置页。
 

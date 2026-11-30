@@ -92,7 +92,7 @@ def inventory(cases):
         groups[case["family"]].append(case)
     lines = ["# 算子输入配置", "",
              "每行是一组输入尺寸、数据类型和算子参数。配置名与结果表中的名称相同，也可传给 `--case` 单独运行。"
-             "[时延结果](../EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么选)", "",
+             "[时延结果](../docs/EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么确定)", "",
              " · ".join(f"[{FAMILY_NAMES[family]}](#{family})" for family, group in groups.items() if group)]
     for family, group in groups.items():
         if not group:
@@ -385,7 +385,7 @@ def render(result):
         backends[row["backend"]] = row
     lines = ["# BM1690E 算子时延", "",
              "每行是一组输入尺寸、数据类型和算子参数，列出 TileLang-TPU 两种后端在相同输入下的实板用时。"
-             "[输入配置](catalog/README.md) · [计时方法](docs/DESIGN.md#计时方法)"]
+             "[输入配置](../catalog/README.md) · [计时方法](DESIGN.md#计时方法)"]
     if coverage["board_dates"]:
         sdk = result["sdk"].removeprefix("ppl_v")
         environment = [f"PPL SDK {sdk}"]
@@ -402,7 +402,7 @@ def render(result):
     scope_rule = " --- |" if mixed else ""
     for family, group in groups.items():
         lines.extend(["", f"## {FAMILY_NAMES[family]}", "",
-                      f"[输入尺寸和数据类型](catalog/README.md#{family})"])
+                      f"[输入尺寸和数据类型](../catalog/README.md#{family})"])
         if any(schedule == "wide_k" for _, schedule in group):
             lines.extend(["", "部分矩阵尺寸测了两种分块。标有“K 分块 256”的配置，每块累加 256 项，其对应的默认配置每块累加 128 项。"])
         lines.extend(["", f"| 配置名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",

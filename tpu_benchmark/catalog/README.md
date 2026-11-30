@@ -1,6 +1,6 @@
 # 算子输入配置
 
-每行是一组输入尺寸、数据类型和算子参数。配置名与结果表中的名称相同，也可传给 `--case` 单独运行。[时延结果](../EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么选)
+每行是一组输入尺寸、数据类型和算子参数。配置名与结果表中的名称相同，也可传给 `--case` 单独运行。[时延结果](../docs/EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么确定)
 
 [矩阵乘法（GEMM）](#gemm) · [RMSNorm](#rmsnorm) · [SwiGLU 前馈网络](#ffn) · [GQA 预填充](#gqa_prefill) · [分页缓存 GQA 解码](#paged_decode) · [GDN 状态递推](#gdn) · [混合专家（MoE）](#moe) · [W4A16 量化矩阵乘法](#w4a16) · [二维卷积（Conv2D）](#conv2d) · [MLA 解码](#mla_decode) · [压缩缓存稀疏解码（CSA）](#csa_decode) · [分块稀疏注意力（MSA）](#msa_prefill) · [mHC 残差混合](#mhc) · [残差相加与 RMSNorm](#add_rmsnorm) · [按索引取行](#row_gather)
 
