@@ -24,10 +24,11 @@ import hashlib
 import os
 from pathlib import Path
 import logging
-import numpy as np
+
 logger = logging.getLogger(__name__)
 
 current = os.path.dirname(os.path.abspath(__file__))
+
 
 def get_cython_compiler() -> Optional[str]:
     """Return the path to the Cython compiler.
@@ -211,53 +212,46 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.lib_generator.update_lib_code(self.wrapped_source)
         self.lib_generator.compile_lib()
         self.lib = self.lib_generator.load_lib()
+        self._initialize_execution()
+
+    def _initialize_execution(self) -> None:
+        """Set up the callable for the loaded library's target ABI."""
         if is_tpu_target(self.target):
             self.lib.tilelang_tpu_run.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
             self.lib.tilelang_tpu_run.restype = ctypes.c_int
-            # TODO: 暂时使用ctypes，后续考虑更高效cython
-            def lambda_forward(*args):
-                host_tensors = [arg.detach().cpu().contiguous() for arg in args]
-                arg_buffers = []
-                arg_sizes = []
-                for tensor in host_tensors:
-                    storage = tensor.untyped_storage()
-                    nbytes = storage.nbytes()
-                    raw = bytes(storage)
-                    buf = ctypes.create_string_buffer(raw, nbytes)
-                    arg_buffers.append(buf)
-                    arg_sizes.append(nbytes)
+            self.func = self._forward_tpu
+            return
 
-                argv = (ctypes.c_void_p * len(args))()
-                for i, buf in enumerate(arg_buffers):
-                    argv[i] = ctypes.cast(buf, ctypes.c_void_p).value
+        self.lib.get_last_error.restype = ctypes.c_char_p
+        result = self.lib.init()
+        if result != 0:
+            error_msg = self.lib.get_last_error().decode('utf-8')
+            raise RuntimeError(f"Initialization failed: {error_msg}")
 
-                ret = self.lib.tilelang_tpu_run(argv)
-                args_list = list(args)
-                for i in self.result_idx:
-                    result_tensor = torch.empty(
-                        args[i].shape, dtype=args[i].dtype, device="cpu")
-                    ctypes.memmove(
-                        result_tensor.data_ptr(),
-                        arg_buffers[i],
-                        arg_sizes[i])
-                    args_list[i][...] = result_tensor.to(args_list[i].device)
+        self.cython_wrapper = CythonKernelWrapper(self.result_idx, self.params, self.lib)
+        self.cython_wrapper.set_dynamic_symbolic_map(self.dynamic_symbolic_map)
+        self.cython_wrapper.set_buffer_dtype_map(self.buffer_dtype_map)
+        self.cython_wrapper.set_static_shape_map(self.static_shape_map)
+        self.cython_wrapper.set_buffer_device_map(self.buffer_device_map)
+        self.cython_wrapper.set_ptr_map(self.ptr_map)
+        self._post_init()
 
-                return ret
-            self.func = lambda_forward
-        else:
-            self.lib.get_last_error.restype = ctypes.c_char_p
-            result = self.lib.init()
-            if result != 0:
-                error_msg = self.lib.get_last_error().decode('utf-8')
-                raise RuntimeError(f"Initialization failed: {error_msg}")
+    def _forward_tpu(self, *args: torch.Tensor) -> int:
+        num_buffers = len(self.params)
+        if len(args) != num_buffers:
+            raise ValueError(
+                f"Expected {num_buffers} TPU buffers including outputs, got {len(args)}")
 
-            self.cython_wrapper = CythonKernelWrapper(self.result_idx, self.params, self.lib)
-            self.cython_wrapper.set_dynamic_symbolic_map(self.dynamic_symbolic_map)
-            self.cython_wrapper.set_buffer_dtype_map(self.buffer_dtype_map)
-            self.cython_wrapper.set_static_shape_map(self.static_shape_map)
-            self.cython_wrapper.set_buffer_device_map(self.buffer_device_map)
-            self.cython_wrapper.set_ptr_map(self.ptr_map)
-            self._post_init()
+        # Stage only the elements of each tensor view in an independent host buffer.
+        host_tensors = [
+            arg.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+            for arg in args
+        ]
+        argv = (ctypes.c_void_p * num_buffers)(*(tensor.data_ptr() for tensor in host_tensors))
+        status = self.lib.tilelang_tpu_run(argv)
+        for i in self.result_idx:
+            args[i].copy_(host_tensors[i])
+        return status
 
     @classmethod
     def from_database(cls,
@@ -292,26 +286,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         adapter.verbose = verbose
         adapter.lib_generator = LibraryGenerator(adapter.target)
         adapter.lib = adapter.lib_generator.load_lib(lib_path=kernel_lib_path)
-
-        if is_tpu_target(adapter.target):
-            adapter.lib.tilelang_tpu_run.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-            adapter.lib.tilelang_tpu_run.restype = ctypes.c_int
-        else:
-            adapter.lib.get_last_error.restype = ctypes.c_char_p
-            result = adapter.lib.init()
-            if result != 0:
-                error_msg = adapter.lib.get_last_error().decode('utf-8')
-                raise RuntimeError(f"Initialization failed: {error_msg}")
-
-        adapter.cython_wrapper = CythonKernelWrapper(adapter.result_idx, adapter.params,
-                                                     adapter.lib)
-        adapter.cython_wrapper.set_dynamic_symbolic_map(adapter.dynamic_symbolic_map)
-        adapter.cython_wrapper.set_buffer_dtype_map(adapter.buffer_dtype_map)
-        adapter.cython_wrapper.set_static_shape_map(adapter.static_shape_map)
-        adapter.cython_wrapper.set_buffer_device_map(adapter.buffer_device_map)
-        adapter.cython_wrapper.set_ptr_map(adapter.ptr_map)
-
-        adapter._post_init()
+        adapter._initialize_execution()
         return adapter
 
     def _process_dynamic_symbolic(self) -> Dict[tir.Var, Tuple[int, int]]:
