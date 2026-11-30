@@ -115,13 +115,15 @@ for rows containing NaNs are unspecified.
 | TileLang op | TPU-Kernel mapping | RV Tensor mapping | Supported dtypes |
 | --- | --- | --- | --- |
 | `ppl_embedding` | `tpu_gdma_h_gather_S2S` | `rvt_dma_hgather` | E4M3, E5M2, FP16, BF16, FP32 payload; UINT32 index |
-| `ppl_gather` | `tpu_gdma_h_gather_S2S` | Not exposed; use `ppl_embedding` | E4M3, E5M2, FP16, BF16, FP32 payload; UINT32 index |
-| `ppl_topk` | `tpu_hau_sort_natural_index` on BM1690 | Not exposed | FP32, INT32, or UINT32 values; INT32 index output |
+| `ppl_gather` | `tpu_gdma_h_gather_S2S` | `rvt_dma_hgather` | E4M3, E5M2, FP16, BF16, FP32 or UINT32 payload, UINT32 indices |
+| `ppl_scatter_add` | Gather, add and write back one row at a time | `rvt_dma_fhscatter` | FP16, BF16 or FP32 payload, INT32 or UINT32 indices |
+| `ppl_topk` | `tpu_hau_sort_natural_index` on BM1690 | Stable comparison-exchange sort on BM1690E | FP32, INT32 or UINT32 global values with INT32 indices. FP32 local values with INT32 or UINT32 indices |
 
-`ppl_gather` and `ppl_topk` are explicit TPU-Kernel operations.
-`ppl_embedding` is the portable row-lookup semantic. The current BM1690E
-runtime rejects `tpu_hau_sort_natural_index`, so `ppl_topk` is limited to
-BM1690 and is diagnosed during target lowering.
+On BM1690E, the current runtime rejects the sorting interface used by
+TPU-Kernel. For RV Tensor, allocate the local scratch buffers documented in
+[`ppl_topk`](../tilelang/language/customize.py) and pass them as `workspace`.
+The supported candidate length depends on how much local memory is available
+for those buffers.
 
 ## Llama operator composition
 

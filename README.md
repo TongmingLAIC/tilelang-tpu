@@ -162,9 +162,9 @@ TPU-Kernel or RV Tensor according to the selected target:
 - `T.ppl_max`
 
 Both programming models provide scalar arithmetic, `exp`, `rsqrt`, sum/max
-reductions, and portable embedding lookup, subject to the documented dtype
-matrix. TPU-Kernel additionally exposes backend-specific gather and BM1690
-top-k operations. The `T.rvt_*` namespace is a low-level BM1690E interface for
+reductions, embedding lookup, row gather, and scatter-add. Top-K is available
+on BM1690 through TPU-Kernel and on BM1690E through RV Tensor.
+The `T.rvt_*` namespace is a low-level BM1690E interface for
 kernels that manage RV Tensor descriptors directly; it must not be mixed with
 high-level `T.ppl_*` semantics inside one kernel. See the
 [`tpu_demo` guide](./tpu_demo/README.md) for examples and the
