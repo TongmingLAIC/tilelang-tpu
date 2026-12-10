@@ -11,6 +11,24 @@ import pytest
 from tpu_benchmark import run
 from tpu_benchmark.catalog import workloads
 from tpu_benchmark.reporting.__main__ import board_blocks, measure, render
+from tpu_benchmark.run.device_timing import validate_device_samples
+
+
+def test_device_samples_cover_the_whole_multicore_launch():
+    clock = {"source": "device RISC-V time CSR", "tick_hz": 50_000_000,
+             "samples": [[[50, 125], [55, 150]], [[205, 295], [200, 250]]]}
+    validate_device_samples(clock, [2.0, 1.9], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="unrecognized device clock source"):
+        validate_device_samples({**clock, "source": "host steady clock"}, [2.0, 1.9], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="50 MHz"):
+        validate_device_samples({**clock, "tick_hz": 1_000_000_000}, [2.0, 1.9], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="first-to-last"):
+        validate_device_samples(clock, [3.4, 2.8], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="participating core"):
+        validate_device_samples(clock, [2.0, 1.9], cores=3, repeats=2)
+    with pytest.raises(ValueError, match="went backwards"):
+        validate_device_samples({**clock, "samples": list(reversed(clock["samples"]))},
+                                [1.9, 2.0], cores=2, repeats=2)
 
 
 def test_resume_does_not_accept_a_worker_receipt_without_controller_exit(tmp_path, monkeypatch):

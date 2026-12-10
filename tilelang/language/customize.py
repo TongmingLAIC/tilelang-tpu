@@ -645,29 +645,64 @@ def _prepare_row_gather(operation, output, param, index, param_h, *, payload_dty
     """Validate a global row-gather contract and return semantic operands."""
     for name, buffer in (("output", output), ("param", param), ("index", index)):
         _require_global_buffer(name, buffer)
-    _require_rank("output", output, 2)
-    _require_rank("param", param, 2)
-    _require_rank("index", index, 2)
+    flat_payload = operation == "ppl_gather" and len(param.shape) == 1
+    flat_index = operation == "ppl_gather" and len(index.shape) == 1
+    _require_rank("output", output, 1 if flat_payload else 2)
+    _require_rank("param", param, 1 if flat_payload else 2)
+    _require_rank("index", index, 1 if flat_index else 2)
     for name, buffer in (("output", output), ("param", param), ("index", index)):
         _require_descriptor_shape(f"{operation} {name}", buffer)
     _require_distinct_storage(operation, output=output, param=param, index=index)
     _require_same_dtype(f"{operation} payload", output, param)
     _require_dtype("output", output,
                    _TPU_ELEMENTWISE_FLOAT_DTYPES if payload_dtypes is None else payload_dtypes)
-    if str(index.dtype) != "uint32":
-        raise ValueError(f"{operation} index dtype must be uint32, got {index.dtype}")
+    _require_dtype(f"{operation} index", index, {"int32", "uint32"} if operation == "ppl_gather" else {"uint32"})
     if not isinstance(param_h, int) or param_h <= 0:
         raise ValueError(f"{operation} param_h must be a positive Python integer")
     try:
         ir.assert_structural_equal(param.shape[0], param_h)
-        ir.assert_structural_equal(output.shape[1], param.shape[1])
+        if not flat_payload:
+            ir.assert_structural_equal(output.shape[1], param.shape[1])
         ir.assert_structural_equal(output.shape[0], index.shape[0])
-        ir.assert_structural_equal(index.shape[1], 1)
+        if not flat_index:
+            ir.assert_structural_equal(index.shape[1], 1)
     except ValueError as error:
         raise ValueError(f"{operation} expects param=(param_h, width), "
                          "output=(count, width), and index=(count, 1)") from error
     return (_tpu_tensor_region(output,
                                "w"), _tpu_tensor_region(param, "r"), _tpu_tensor_region(index, "r"))
+
+
+def ppl_read_i32(buffer, row, col, *, mutable=False):
+    """Read one element of a contiguous rank-2 global INT32 metadata input.
+
+    The device control processor reads the value to select a page or bound a
+    loop. Indices must be in bounds. Use mutable=True for storage modified
+    by this kernel and call ppl_sync() before reading accelerator results.
+    The mutable load acquires the cache line on hardware.
+    """
+    _require_global_buffer("ppl_read_i32 input", buffer)
+    _require_rank("ppl_read_i32 input", buffer, 2)
+    _require_dtype("ppl_read_i32 input", buffer, {"int32"})
+    name = "tl.tpu.read_i32_mutable" if mutable else "tl.tpu.read_i32"
+    return T.call_extern("int32", name, _tpu_tensor_region(buffer, "r"), row, col)
+
+
+def ppl_write_i32(buffer, row, col, value):
+    """Store an INT32 control value at an in-bounds global metadata location.
+
+    Use ppl_sync() when handing the buffer between the control processor and
+    accelerator commands. The writer owns the location until that handoff.
+    """
+    _require_global_buffer("ppl_write_i32 output", buffer)
+    _require_rank("ppl_write_i32 output", buffer, 2)
+    _require_dtype("ppl_write_i32 output", buffer, {"int32"})
+    return T.call_extern("handle", "tl.tpu.write_i32", _tpu_tensor_region(buffer, "w"), row, col, value)
+
+
+def ppl_sync():
+    """Wait for this core's accelerator commands and order its global metadata accesses."""
+    return T.call_extern("handle", "tl.tpu.sync")
 
 
 def ppl_gather(output, param, index, param_h):
@@ -676,26 +711,27 @@ def ppl_gather(output, param, index, param_h):
     Args:
         output: Global output buffer with shape ``(count, width)``.
         param: Global source table with shape ``(param_h, width)``.
-        index: Global ``uint32`` row indices with shape ``(count, 1)``.
+        index: Global INT32 or UINT32 row indices with shape ``(count, 1)`` or ``(count,)``.
         param_h: Positive static row count, equal to ``param.shape[0]``.
 
     Returns:
         PrimExpr: Handle to the portable gather semantic operation.
 
     Notes:
-        Output, source, and index are contiguous rank-2 global buffers and
+        Source and output may also be rank-1 vectors (one element per row).
+        All operands are contiguous global buffers and
         must use distinct storage. Every index must lie in ``[0, param_h)``;
         the caller validates indices before launch. Repeated indices and
         arbitrary index order are supported. RV uses a global DMA gather
         and does not require a local workspace.
 
     Dtype support:
-        - TPU-Kernel: E4M3, E5M2, FP16, BF16, FP32, and UINT32 payloads; UINT32 index.
-        - RV Tensor: E4M3, E5M2, FP16, BF16, FP32, and UINT32 payloads; UINT32 index.
+        - TPU-Kernel: E4M3, E5M2, FP16, BF16, FP32, and INT32/UINT32 payloads; INT32/UINT32 index.
+        - RV Tensor: E4M3, E5M2, FP16, BF16, FP32, and INT32/UINT32 payloads; INT32/UINT32 index.
     """
     outptr, paramptr, indexptr = _prepare_row_gather(
         "ppl_gather", output, param, index, param_h,
-        payload_dtypes=_TPU_ELEMENTWISE_FLOAT_DTYPES | {"uint32"})
+        payload_dtypes=_TPU_ELEMENTWISE_FLOAT_DTYPES | {"int32", "uint32"})
     return T.call_extern("handle", "tl.tpu.gather", outptr, paramptr, indexptr, param_h)
 
 
@@ -843,17 +879,25 @@ def ppl_rsqrt(out, inp):
 
 
 @T.macro
-def _dq2_impl(out, src_packed, offset_scale, gsize):
+def _dq2_impl(out, src_packed, offset_scale, gsize, valid_columns):
     # One EU per row holds integer codes, FP32 codes, offset, and scale.
     # Expose all scratch writes to lifetime/address analysis.
     scratch = T.alloc_shared((out.shape[0], 16), "float32")
     T.call_extern("handle", "tl.tpu.dq2", _tpu_tensor_region(out, "w"),
                   _tpu_tensor_region(src_packed, "r"),
                   _tpu_tensor_region(offset_scale, "r"), gsize,
-                  _tpu_tensor_region(scratch, "rw"))
+                  _tpu_tensor_region(scratch, "rw"), valid_columns)
 
 
-def ppl_dq2(out, src_packed, offset_scale, gsize):
+@T.macro
+def _dq2_with_scale(out, src_packed, zero, scale, gsize, valid_columns):
+    params = T.alloc_shared((zero.shape[0], zero.shape[1]), "uint32")
+    T.call_extern("handle", "tl.tpu.pack_dq2_params", _tpu_tensor_region(params, "w"),
+                  _tpu_tensor_region(zero, "r"), _tpu_tensor_region(scale, "r"))
+    _dq2_impl(out, src_packed, params, gsize, valid_columns)
+
+
+def ppl_dq2(out, src_packed, offset_scale, gsize, *, scale=None, valid_columns=None):
     """Group dequantization: ``out = cast((float32(q) - offset) * scale)``.
 
     All operands are distinct rank-2 local tiles. ``out`` is FP16/BF16 (N,K).
@@ -861,7 +905,10 @@ def ppl_dq2(out, src_packed, offset_scale, gsize):
     per element, least significant nibble first. Its width is K/(bits/4).
     ``offset_scale`` is UINT32 (N,K/gsize): the low/high FP16 halves encode
     offset/scale. These halves are bit representations, not integer values.
-    Group size is positive and divides K.
+    With a separate FP16 ``scale`` tensor, ``offset_scale`` holds UINT8 zero
+    points of the same shape. The device converts and packs both halves.
+    Group size is positive and divides K. For a partial final tile,
+    ``valid_columns`` sets the number of codes read; the rest of the output is zero.
 
     RV and BM1690E TPU-Kernel use integer unpacking and FP32 arithmetic for
     dequantization. TPU-Kernel supports group sizes 32, 64, 128, and 256.
@@ -872,7 +919,7 @@ def ppl_dq2(out, src_packed, offset_scale, gsize):
         _require_local_buffer(name, buffer)
     _require_dtype("out", out, {"float16", "bfloat16"})
     _require_dtype("src", src_packed, {"uint8", "uint16", "uint32"})
-    _require_dtype("offset_scale", offset_scale, {"uint32"})
+    _require_dtype("offset_scale", offset_scale, {"uint32"} if scale is None else {"uint8"})
     _require_rank("out", out, 2)
     _require_rank("src", src_packed, 2)
     _require_rank("offset_scale", offset_scale, 2)
@@ -891,9 +938,11 @@ def ppl_dq2(out, src_packed, offset_scale, gsize):
     scale_w = _static_positive_dim("ppl_dq2 offset_scale W", offset_scale.shape[1])
 
     codes_per_word = {"uint8": 2, "uint16": 4, "uint32": 8}[str(src_packed.dtype)]
-    if src_w * codes_per_word != out_k:
-        raise ValueError("ppl_dq2 packed width times codes per word must equal K: "
-                         f"W={src_w}, codes_per_word={codes_per_word}, K={out_k}")
+    valid = out_k if valid_columns is None else _static_positive_dim("ppl_dq2 valid_columns", valid_columns)
+    if valid > out_k or (valid_columns is None and out_k % codes_per_word
+                         or src_w != (valid + codes_per_word - 1) // codes_per_word):
+        raise ValueError("ppl_dq2 packed width must cover exactly the valid columns: "
+                         f"W={src_w}, codes_per_word={codes_per_word}, valid={valid}, K={out_k}")
     if out_k % group_size != 0:
         raise ValueError("ppl_dq2 requires gsize to divide K, got "
                          f"gsize={group_size}, K={out_k}")
@@ -905,7 +954,13 @@ def ppl_dq2(out, src_packed, offset_scale, gsize):
         raise ValueError("ppl_dq2 requires out, src, and offset_scale to share "
                          "the same N extent")
 
-    return _dq2_impl(out, src_packed, offset_scale, group_size)
+    if scale is not None:
+        _require_local_buffer("scale", scale)
+        _require_dtype("scale", scale, {"float16"})
+        _require_same_shape("ppl_dq2 scale/zero", scale, offset_scale)
+        _require_distinct_storage("ppl_dq2", out=out, src=src_packed, zero=offset_scale, scale=scale)
+        return _dq2_with_scale(out, src_packed, offset_scale, scale, group_size, valid)
+    return _dq2_impl(out, src_packed, offset_scale, group_size, valid)
 
 
 def ppl_scatter(dst, src, index):

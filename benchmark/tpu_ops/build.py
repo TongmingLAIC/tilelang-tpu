@@ -99,7 +99,8 @@ def build_tilelang(case, config, directory, sdk, model, runtime, variant, *, pro
     return "main_kernel", "main_kernel", cores
 
 
-def build_runner(case, config, directory, sdk, model, runtime, implementation, *, program=None):
+def build_runner(case, config, directory, sdk, model, runtime, implementation, *, program=None,
+                 device_timing=False, calibrate_clock=False):
     from tilelang.jit.adapter.ppl_layout import resolve_ppl_layout
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -117,6 +118,8 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation, *
                 raise RuntimeError(f"validated cmodel source changed: {file}")
         if digest(directory / "kernel.c") != manifest["device_source_sha256"]:
             raise RuntimeError("validated cmodel source hash changed")
+        if device_timing != manifest.get("device_timing", False) or calibrate_clock != manifest.get("calibrate_clock", False):
+            raise ValueError("candidate uses different clock instrumentation than the validated CModel source")
         name = "bench" if implementation == "ppl" else "main_kernel"
         entry = manifest["entry"]
         cores = manifest["cores"]
@@ -131,6 +134,11 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation, *
     if runtime == "cmodel":
         from .command_safety import bound_command_epochs
         source, command_epoch = bound_command_epochs(source, case, model)
+        if device_timing:
+            from .device_clock import instrument
+            if calibrate_clock:
+                cores = int(config["probe_cores"])
+            source = instrument(source, model, cores, calibrate_clock)
         (directory / "kernel.c").write_text(source)
     else:
         command_epoch = manifest.get("command_epoch")
@@ -178,14 +186,22 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation, *
         raise RuntimeError("fixed-shape benchmark ABI must contain pointers only")
     fields = [p.strip().split()[-1] for p in params]
     fill_args = ",".join(f"(unsigned long long)ptrs[{i}]" for i in range(len(fields)))
+    timing_words = int(device_timing)
     binding = f'''#include "kernel.cpp"
 static std::vector<char> prepare_api(const std::vector<void *> &ptrs) {{
-  if(ptrs.size() != {len(fields)}) throw std::runtime_error("pointer count");
+  if(ptrs.size() != {len(fields) + timing_words}) throw std::runtime_error("pointer count");
   auto api=fill_{name}_struct({fill_args});
   int status={name}_check_mem_s(&api);
   if(status) throw std::runtime_error("memory planner: " + std::to_string(status));
-  std::vector<char> bytes(sizeof(api)*{cores});
-  for(int i=0;i<{cores};++i) std::memcpy(bytes.data()+i*sizeof(api),&api,sizeof(api));
+  const size_t stride = sizeof(api) + {timing_words} * sizeof(uint64_t);
+  std::vector<char> bytes(stride*{cores});
+  for(int i=0;i<{cores};++i) {{
+    std::memcpy(bytes.data()+i*stride,&api,sizeof(api));
+    if ({timing_words}) {{
+      uint64_t stamp = reinterpret_cast<uintptr_t>(ptrs.back());
+      std::memcpy(bytes.data()+i*stride+sizeof(api), &stamp, sizeof(stamp));
+    }}
+  }}
   return bytes;
 }}
 static const char *entry_name() {{ return "{entry}"; }}
@@ -194,6 +210,12 @@ static int core_count() {{ return {cores}; }}
 '''
     (directory / "binding.inc").write_text(binding)
     definitions = [f"-D{x}" for x in layout.compile_definitions]
+    if device_timing:
+        definitions += ["-DBENCH_DEVICE_CLOCK"]
+    if calibrate_clock:
+        if not device_timing:
+            raise ValueError("clock calibration requires device timing")
+        definitions += ["-DBENCH_COLLECT_BARRIER"]
     if model == "rv":
         definitions += ["-DTILELANG_TPU_RV"]
     else:
@@ -240,6 +262,8 @@ static int core_count() {{ return {cores}; }}
     canonical = re.sub(r"\s+", "", canonical)
     result = {
         "device_source_sha256": digest(directory / "kernel.c"),
+        "device_timing": device_timing,
+        "calibrate_clock": calibrate_clock,
         "canonical_device_sha256": hashlib.sha256(canonical.encode()).hexdigest(),
         "runner_source_sha256": digest(HERE / "native_runner.cpp"),
         "sdk": str(Path(sdk).resolve()),

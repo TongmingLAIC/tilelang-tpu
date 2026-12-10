@@ -1094,6 +1094,10 @@ private:
                op_name == "tl.tpu.add_scalar" || op_name == "tl.tpu.rsqrt") {
       mark_arg(1, BufferAccessKind::kWrite);
       mark_arg(2, BufferAccessKind::kRead);
+    } else if (op_name == "tl.tpu.pack_dq2_params") {
+      mark_arg(1, BufferAccessKind::kWrite);
+      mark_arg(2, BufferAccessKind::kRead);
+      mark_arg(3, BufferAccessKind::kRead);
     } else if (op_name == "tl.tpu.dq2") {
       mark_arg(1, BufferAccessKind::kWrite);
       mark_arg(2, BufferAccessKind::kRead);
@@ -1125,6 +1129,12 @@ private:
       for (size_t i = 1; i <= 4; ++i) {
         mark_arg(i, BufferAccessKind::kConservative);
       }
+    } else if (op_name == "tl.tpu.sync") {
+      // A per-core completion fence has no tensor operands.
+    } else if (op_name == "tl.tpu.write_i32") {
+      mark_arg(1, BufferAccessKind::kWrite);
+    } else if (op_name == "tl.tpu.read_i32" || op_name == "tl.tpu.read_i32_mutable") {
+      mark_arg(1, BufferAccessKind::kRead);
     } else if (op_name == "tl.tpukernel.gather" ||
                op_name == "tl.tpu.gather" || op_name == "tl.tpu.embedding") {
       mark_arg(1, BufferAccessKind::kWrite);
