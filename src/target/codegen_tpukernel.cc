@@ -106,6 +106,128 @@ std::string FloatingLiteral(double value) {
 
 } // namespace
 
+// The BM1690E SDK exports HAU sort stubs. Emit a TPU-Kernel TIU sorting
+// network instead. W-gather reads the partner at (position ^ step) for every
+// element in a row, and the compare/select instructions run across the tile.
+void CodeGenTileLangTPU::DeclareBM1690ETopK() {
+  decl_stream << R"TOPK(
+static inline variable_t tl_topk_tensor(local_addr_t addr) {
+  return (variable_t){.type = TENSOR, .context.addr = addr};
+}
+
+static inline variable_t tl_topk_scalar(uint32_t x) {
+  return (variable_t){.type = SCALAR, .context.scalar.u32 = x};
+}
+
+static inline void tl_topk_gather(local_addr_t out, local_addr_t in,
+                                  local_addr_t perm, const dim4 *shape, int width) {
+  // Each row has its own indices along W in the same lane as its data.
+  tpu_bdc_batch_bcast_w_gather(out, in, perm, shape, width, DT_UINT32, DT_UINT16, false);
+}
+
+static void tl_bm1690e_topk(__tilelang_tpu_tensor_info dst,
+                            __tilelang_tpu_tensor_info idx,
+                            __tilelang_tpu_tensor_info src, bool local,
+                            int rows, int length, int k, int width, bool descending,
+                            data_type_t dtype, const local_addr_t work[8]) {
+  const local_addr_t values = work[0], keys = work[1], indices = work[2],
+                     partner = work[3], keep = work[4], temp = work[5],
+                     positions = work[6], perm = work[7];
+  const variable_t key = tl_topk_tensor(keys), other = tl_topk_tensor(partner),
+                   flag = tl_topk_tensor(keep), tmp = tl_topk_tensor(temp),
+                   position = tl_topk_tensor(positions);
+  const variable_t zero = tl_topk_scalar(0), one = tl_topk_scalar(1),
+                   sign = tl_topk_scalar(0x80000000u),
+                   max_signed = tl_topk_scalar(0x7fffffffu),
+                   infinity = tl_topk_scalar(0x7f800000u),
+                   max_key = tl_topk_scalar(0xffffffffu),
+                   limit = tl_topk_scalar(length);
+  tpu_poll();
+  for (int row = 0; row < rows; row += NPU_NUM) {
+    int count = MIN(rows - row, NPU_NUM);
+    dim4 shape = {1, count, 1, width}, input = {1, count, 1, length},
+         output = {1, count, 1, k};
+    int group = row / NPU_NUM;
+    tpu_bdc_arithmetic_sequence_bcast(positions, count, 0, 1, width);
+    tpu_bdc_cpy(indices, positions, &shape, NULL, NULL, DT_UINT32);
+    tpu_bdc_set_C(values, zero.context.scalar, &shape, NULL, DT_UINT32);
+    tpu_poll();
+    if (local) {
+      tpu_gdma_cpy_L2L(values, src.addr + group * src.stride.c * 4,
+                       &input, NULL, &src.stride, DT_UINT32);
+    } else {
+      tpu_gdma_cpy_S2L(values, src.addr, &input, NULL, NULL, DT_UINT32);
+    }
+    tpu_poll();
+    // Sort integer keys so FP32 data never passes through FP arithmetic.
+    // Canonical keys for +/-0 and NaNs preserve input order on ties.
+    if (dtype == DT_FP32) {
+      variable_t raw = tl_topk_tensor(values);
+      tpu_bdc_xor_C(partner, values, sign.context.scalar, &shape, NULL, NULL, DT_UINT32);
+      tpu_bdc_not(keys, values, &shape, NULL, NULL, DT_UINT32);
+      tpu_bdc_greater_select(keys, &raw, &max_signed, &key, &other, &shape, DT_UINT32, DT_UINT32);
+      tpu_bdc_and_C(temp, values, max_signed.context.scalar, &shape, NULL, NULL, DT_UINT32);
+      tpu_bdc_equal_select(keys, &tmp, &zero, &sign, &key, &shape, DT_UINT32, DT_UINT32);
+      tpu_bdc_greater_select(keys, &tmp, &infinity, &max_key, &key, &shape, DT_UINT32, DT_UINT32);
+    } else if (dtype == DT_INT32) {
+      tpu_bdc_xor_C(keys, values, sign.context.scalar, &shape, NULL, NULL, DT_UINT32);
+    } else {
+      tpu_bdc_cpy(keys, values, &shape, NULL, NULL, DT_UINT32);
+    }
+    // All padding indices are larger than all real indices, even when the
+    // worst key itself occurs in the input.
+    if (length != width) {
+      tpu_bdc_less_select(keys, &position, &limit, &key, descending ? &zero : &max_key,
+                          &shape, DT_UINT32, DT_UINT32);
+    }
+    for (int span = 2; span <= width; span *= 2) {
+      for (int step = span / 2; step; step /= 2) {
+        scalar_t distance = {.u32 = step}, run = {.u32 = span};
+        tpu_bdc_xor_C(temp, positions, distance, &shape, NULL, NULL, DT_UINT32);
+        tpu_bdc_cast(perm, temp, &shape, NULL, NULL, DT_UINT16, DT_UINT32, RM_HALF_TO_EVEN);
+        tl_topk_gather(partner, indices, perm, &shape, width);
+        tpu_bdc_less(keep, indices, partner, one.context.scalar, &shape, NULL, NULL, NULL,
+                     DT_UINT32, DT_UINT32);
+        tl_topk_gather(partner, keys, perm, &shape, width);
+        tpu_bdc_equal_select(keep, &key, &other, &flag, &zero, &shape, DT_UINT32, DT_UINT32);
+        if (descending) {
+          tpu_bdc_greater_select(keep, &key, &other, &one, &flag, &shape, DT_UINT32, DT_UINT32);
+        } else {
+          tpu_bdc_less_select(keep, &key, &other, &one, &flag, &shape, DT_UINT32, DT_UINT32);
+        }
+        // Flip the comparison on the opposite side of each bitonic run.
+        tpu_bdc_and_C(temp, positions, distance, &shape, NULL, NULL, DT_UINT32);
+        tpu_bdc_equal_C(temp, temp, zero.context.scalar, one.context.scalar, &shape,
+                        NULL, NULL, DT_UINT32, DT_UINT32);
+        tpu_bdc_xor(keep, keep, temp, &shape, NULL, NULL, NULL, DT_UINT32);
+        tpu_bdc_and_C(temp, positions, run, &shape, NULL, NULL, DT_UINT32);
+        tpu_bdc_equal_C(temp, temp, zero.context.scalar, one.context.scalar, &shape,
+                        NULL, NULL, DT_UINT32, DT_UINT32);
+        tpu_bdc_xor(keep, keep, temp, &shape, NULL, NULL, NULL, DT_UINT32);
+        tpu_bdc_equal_select(keys, &flag, &one, &key, &other, &shape, DT_UINT32, DT_UINT32);
+        tl_topk_gather(partner, indices, perm, &shape, width);
+        variable_t ids = tl_topk_tensor(indices);
+        tpu_bdc_equal_select(indices, &flag, &one, &ids, &other, &shape, DT_UINT32, DT_UINT32);
+      }
+    }
+    tpu_bdc_cast(perm, indices, &shape, NULL, NULL, DT_UINT16, DT_UINT32, RM_HALF_TO_EVEN);
+    tl_topk_gather(partner, values, perm, &shape, width);
+    tpu_poll();
+    if (local) {
+      tpu_gdma_cpy_L2L(dst.addr + group * dst.stride.c * 4, partner,
+                       &output, &dst.stride, NULL, DT_UINT32);
+      tpu_gdma_cpy_L2L(idx.addr + group * idx.stride.c * 4, indices,
+                       &output, &idx.stride, NULL, DT_UINT32);
+    } else {
+      tpu_gdma_cpy_L2S(dst.addr, partner, &output, NULL, NULL, DT_UINT32);
+      tpu_gdma_cpy_L2S(idx.addr, indices, &output, NULL, NULL, DT_UINT32);
+    }
+    tpu_poll();
+  }
+}
+)TOPK";
+}
+
 void CodeGenTileLangTPU::EmitTPUKernelCopy(
     const std::string &src, bool src_is_global, const std::string &src_dtype,
     const std::string &dst, bool dst_is_global, const std::string &dst_dtype) {
@@ -1390,10 +1512,6 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     this->PrintIndent();
     this->stream << "}\n";
   } else if (op_name == "tl.tpukernel.topk" || op_name == "tl.tpu.topk") {
-    ICHECK(target_programming_model_ == "rv" || target_chip_ != "bm1690e")
-        << op_name
-        << " is unavailable on BM1690E: the PPL 1.7 "
-           "tpub_7_1_e runtime rejects tpu_hau_sort_natural_index";
     const bool has_workspace = op_name == "tl.tpu.topk";
     ICHECK_EQ(op->args.size(), has_workspace ? 15U : 7U)
         << op_name
@@ -1457,32 +1575,74 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     const std::string &dst_data = tensors[0];
     const std::string &dst_idx = tensors[1];
     const std::string &src = tensors[2];
-    auto emit_rv_topk = [&]() {
-      ICHECK(has_workspace) << "RV Top-K requires explicit local workspace";
-      ICHECK_LE(length_val, 32768) << "RV Top-K length must not exceed 32768";
+    auto emit_bm1690e_topk = [&]() {
+      const bool rv = target_programming_model_ == "rv";
+      ICHECK(!rv || has_workspace) << "RV Top-K requires explicit local workspace";
+      if (length_val > 32768) {
+        throw tvm::runtime::Error(rv ? "RV Top-K length must not exceed 32768"
+                                     : "BM1690E TPU-Kernel Top-K length must not exceed 32768");
+      }
       int width = 32;
       while (width < length_val) {
         width *= 2;
       }
       const int rows = local_rows ? src_shape[1] : 1;
-      std::unordered_set<const VarNode *> storage;
-      for (const auto &operand : operands) {
-        storage.insert(operand.data_var);
-      }
       std::vector<std::string> workspace;
-      for (size_t i = 0; i < 8; ++i) {
-        auto work = ParseWholeBufferRegion(op->args[4 + i],
-                                          "RV Top-K workspace", 3);
-        ICHECK(work.is_local && work.rank == 2 &&
-               work.shape4 == std::vector<int>({1, rows, 1, width}))
-            << "RV Top-K workspace has an invalid shape or scope";
-        ICHECK_EQ(work.dtype, DataType::UInt(i == 7 ? 16 : 32));
-        ICHECK(storage.insert(work.data_var).second)
-            << "RV Top-K workspaces and operands must use distinct storage";
-        workspace.push_back(work.descriptor);
+      if (has_workspace) {
+        std::unordered_set<const VarNode *> storage;
+        for (const auto &operand : operands) {
+          storage.insert(operand.data_var);
+        }
+        for (size_t i = 0; i < 8; ++i) {
+          auto work = ParseWholeBufferRegion(op->args[4 + i], "Top-K workspace", 3);
+          ICHECK(work.is_local && work.rank == 2 &&
+                 work.shape4 == std::vector<int>({1, rows, 1, width}))
+              << "Top-K workspace has an invalid shape or scope";
+          ICHECK_EQ(work.dtype, DataType::UInt(i == 7 ? 16 : 32));
+          ICHECK(storage.insert(work.data_var).second)
+              << "Top-K workspaces and operands must use distinct storage";
+          workspace.push_back(work.descriptor);
+        }
       }
-      EmitRVTopK(dst_data, dst_idx, src, dtype_, local_rows, rows,
-                 length_val, K_val, descended_val, workspace);
+      if (rv) {
+        EmitRVTopK(dst_data, dst_idx, src, dtype_, local_rows, rows,
+                   length_val, K_val, descended_val, workspace);
+        return;
+      }
+
+      // AddressAssign records the highest occupied byte across all local
+      // allocations. Successive groups of rows reuse scratch above that peak.
+      int64_t base = 0;
+      if (!has_workspace) {
+        auto peak = f_attrs.GetAttr<Integer>("tilelang.tpu.lmem.statistics.peak_bytes");
+        ICHECK(peak.defined()) << "BM1690E TPU-Kernel Top-K requires assigned LMEM addresses";
+        base = tl::tpuv7::AlignUp(peak.value()->value, tl::tpuv7::kTensorAlignBytes);
+        const int64_t scratch_bytes = 30LL * width;
+        if (base + scratch_bytes > tl::tpuv7::kBankNum * tl::tpuv7::kBankSize) {
+          std::ostringstream message;
+          message << "BM1690E TPU-Kernel Top-K requires " << scratch_bytes
+                  << " scratch bytes per lane above the assigned LMEM peak " << base;
+          throw tvm::runtime::Error(message.str());
+        }
+      }
+      uses_bm1690e_topk_ = true;
+      PrintIndent();
+      stream << "tl_bm1690e_topk(" << dst_data << ", " << dst_idx << ", " << src
+             << ", " << (local_rows ? "true" : "false") << ", " << rows << ", "
+             << length_val << ", " << K_val << ", " << width << ", "
+             << (descended_val ? "true" : "false") << ", " << dtype
+             << ", (const local_addr_t[8]){";
+      for (int i = 0; i < 8; ++i) {
+        if (i) {
+          stream << ", ";
+        }
+        if (has_workspace) {
+          stream << workspace[i] << ".addr";
+        } else {
+          stream << base + i * width * 4;
+        }
+      }
+      stream << "});\n";
     };
     if (local_rows) {
       ICHECK_EQ(dtype_, DataType::Float(32))
@@ -1495,8 +1655,8 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
           << op_name << " local value and index outputs must have matching shapes";
       ICHECK(dst_data_shape[3] == K_val || dst_data_shape[3] == length_val)
           << op_name << " local output width must equal K or length";
-      if (target_programming_model_ == "rv") {
-        emit_rv_topk();
+      if (target_programming_model_ == "rv" || target_chip_ == "bm1690e") {
+        emit_bm1690e_topk();
         return true;
       }
 
@@ -1586,8 +1746,8 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     // unused, unspecified length-K tail.
     require_vector_shape(dst_data_shape, K_val, "dst_data");
     require_vector_shape(dst_idx_shape, K_val, "dst_idx");
-    if (target_programming_model_ == "rv") {
-      emit_rv_topk();
+    if (target_programming_model_ == "rv" || target_chip_ == "bm1690e") {
+      emit_bm1690e_topk();
       return true;
     }
 

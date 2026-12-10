@@ -167,14 +167,17 @@ def build_case_specs() -> Tuple[CaseSpec, ...]:
     for dtype in _FLOAT_DTYPES:
         add("gather", dtype)
 
-    # The BM1690E PPL 1.7 CModel terminates inside this HAU primitive.  Keep
-    # the probes in the shared registry but schedule them only for BM1690.
-    add("topk", "float32", "descending", supported_chips=("bm1690",), descended=True)
-    add("topk", "float32", "ascending", supported_chips=("bm1690",), descended=False)
-    add("topk", "int32", "descending", supported_chips=("bm1690",), descended=True)
-    add("topk", "uint32", "descending", supported_chips=("bm1690",), descended=True)
-    add("topk", "int32", "ascending", supported_chips=("bm1690",), descended=False)
-    add("topk", "uint32", "ascending", supported_chips=("bm1690",), descended=False)
+    add("topk", "float32", "descending", descended=True)
+    add("topk", "float32", "ascending", descended=False)
+    add("topk", "float32", "vector-k1", length=33, k=1, descended=True)
+    add("topk", "float32", "vector-full", length=17, k=17, descended=False)
+    add("topk", "float32", "vector-csa", length=4096, k=128, descended=True)
+    add("topk", "float32", "row-msa", rows=3, length=129, k=16, descended=True)
+    add("topk", "float32", "row-full-width", rows=65, length=17, k=5, descended=False,
+        full_output=True, index_dtype="uint32")
+    for dtype in ("int32", "uint32"):
+        add("topk", dtype, "descending", descended=True)
+        add("topk", dtype, "ascending", descended=False)
 
     case_ids = [case.case_id for case in cases]
     if len(case_ids) != len(set(case_ids)):
@@ -725,43 +728,73 @@ def _run_gather(spec: CaseSpec, chip: str, runtime_mode: str, tilelang: Any, T: 
 
 def _run_topk(spec: CaseSpec, chip: str, runtime_mode: str, tilelang: Any, T: Any, torch: Any,
               generator: Any) -> Tuple[Dict[str, Any], Dict[str, float]]:
-    length, k = 257, 11
+    length = spec.parameters.get("length", 257)
+    k = spec.parameters.get("k", 11)
+    rows = spec.parameters.get("rows", 1)
+    local_rows = "rows" in spec.parameters
+    output_width = length if spec.parameters.get("full_output") else k
+    input_shape = (rows, length) if local_rows else (length,)
+    output_shape = (rows, output_width) if local_rows else (k,)
     dtype = spec.dtype
+    index_dtype = spec.parameters.get("index_dtype", "int32")
     descended = bool(spec.parameters["descended"])
 
     @T.prim_func
-    def kernel(src: T.Tensor((length,), dtype), dst_data: T.Tensor((k,), dtype), dst_idx: T.Tensor(
-        (k,), "int32")):
+    def kernel(src: T.Tensor(input_shape, dtype), dst_data: T.Tensor(output_shape, dtype),
+               dst_idx: T.Tensor(output_shape, index_dtype)):
         with T.Kernel(1, 1, is_cpu=True) as (_bx, _by):
-            T.ppl_topk(dst_data, dst_idx, src, k, descended, length)
+            if local_rows:
+                source = T.alloc_shared(input_shape, dtype)
+                values = T.alloc_shared(output_shape, dtype)
+                indices = T.alloc_shared(output_shape, index_dtype)
+                T.ppl_copy(src, source)
+                if output_width > k:
+                    T.ppl_copy(dst_data, values)
+                    T.ppl_copy(dst_idx, indices)
+                T.ppl_topk(values, indices, source, k, descended, length)
+                T.ppl_copy(values, dst_data)
+                T.ppl_copy(indices, dst_idx)
+            else:
+                T.ppl_topk(dst_data, dst_idx, src, k, descended, length)
 
-    # Deliberately include repeated values.  ``sort_natural_index`` promises a
-    # stable ordering, so equal keys must retain their increasing natural
-    # source index instead of returning an arbitrary top-k subset.
-    del generator
-    repeated = torch.arange(length, dtype=torch.int64) % 17
+    # Ties across the K boundary make an arbitrary subset of equal keys observable.
+    repeated = torch.randint(17, input_shape, generator=generator)
+    if local_rows:
+        repeated[0].fill_(8)
     if dtype == "float32":
         src = (repeated.float() * 0.125 - 1.0).contiguous()
-        reference_values = src.double()
+        if chip == "bm1690e":
+            # Real infinities can tie with padded lanes. Alternating signed
+            # zeros must keep both their source order and their original bits.
+            row = src.view(-1, length)[-1]
+            special = torch.tensor([0xff800000, 0x80000000, 0, 0x7f800000, 0xffc00002, 0x7fc01234],
+                                   dtype=torch.uint32).view(torch.float32)
+            row[:len(special)] = special[:length]
+            if length >= 2:
+                row[-2:] = torch.tensor([float("inf"), float("-inf")])
     elif dtype == "int32":
         src = (repeated - 8).to(torch.int32).contiguous()
-        reference_values = src.to(torch.int64)
     else:
         src = repeated.to(torch.uint32).contiguous()
-        reference_values = src.to(torch.int64)
-    dst_data = torch.zeros(k, dtype=_torch_dtype(torch, dtype))
-    dst_idx = torch.zeros(k, dtype=torch.int32)
+    if dtype in ("int32", "uint32"):
+        extremes = torch.iinfo(src.dtype)
+        src[:4] = torch.tensor([extremes.min, extremes.max, extremes.max, extremes.min], dtype=src.dtype)
+    dst_data = torch.full(output_shape, 123, dtype=_torch_dtype(torch, dtype))
+    dst_idx = torch.full(output_shape, 23456, dtype=_torch_dtype(torch, index_dtype))
+    expected_data = dst_data.clone()
+    expected_idx = dst_idx.clone()
+    # FP64 exactly represents every FP32, INT32 and UINT32 score in these cases.
+    reference_values = src.to(torch.float64)
+    indices = torch.argsort(reference_values, dim=-1, descending=descended, stable=True)[..., :k]
+    expected_data[..., :k] = src.view(torch.int32).gather(-1, indices).view(src.dtype)
+    expected_idx[..., :k] = indices.to(dst_idx.dtype)
     timing = _compile_and_launch(
         tilelang, kernel, (src, dst_data, dst_idx), chip, runtime_mode, out_idx=[1, 2])
-    values = reference_values.tolist()
-    ordered_indices = sorted(
-        range(length),
-        key=lambda index: (-values[index] if descended else values[index], index),
-    )
-    expected_idx64 = torch.tensor(ordered_indices[:k], dtype=torch.int64)
-    expected_idx = expected_idx64.to(torch.int32)
-    expected_data = src[expected_idx64]
-    data_metrics = _comparison(dst_data, expected_data, atol=0.0, rtol=0.0, exact=True)
+    if dtype == "float32":
+        data_metrics = _comparison(dst_data.view(torch.int32), expected_data.view(torch.int32),
+                                   atol=0.0, rtol=0.0, exact=True)
+    else:
+        data_metrics = _comparison(dst_data, expected_data, atol=0.0, rtol=0.0, exact=True)
     index_metrics = _comparison(dst_idx, expected_idx, atol=0.0, rtol=0.0, exact=True)
     return {
         "valid_prefix_length": k,
