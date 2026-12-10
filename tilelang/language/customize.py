@@ -724,13 +724,17 @@ def ppl_topk(dst_data, dst_idx, src, K, descended, length, *, workspace=None):
     ``rows=1`` for global vectors. Their storage must be distinct from each
     other and all public operands; their contents are overwritten internally.
     Workspaces can be reused between consecutive calls with matching shapes.
-    Omitting ``workspace`` preserves the TPU-Kernel implementation and its
-    original L2 scratch allocation without reserving RV local workspaces.
+    On BM1690E, TPU-Kernel sorts the same (value key, original index) pairs
+    with TIU compare/select and width gather. With no explicit workspace it
+    reuses one group of up to 64 rows, using 30 * padded_width bytes per lane
+    after the assigned local allocations (maximum width 8192 in 256 KiB).
+    Explicit workspaces use their compiler-assigned addresses. BM1690
+    TPU-Kernel uses the SDK HAU and its original L2 workspace.
 
     Dtype support:
         - Global vectors on BM1690: FP32, INT32, or UINT32 values; INT32 indices.
         - Local row-wise tiles on BM1690: FP32 values; INT32 or UINT32 indices.
-        - TPU-Kernel on BM1690E: unavailable in the current SDK.
+        - TPU-Kernel on BM1690E: the same global and local dtype contracts.
         - RV Tensor on BM1690E: the same global and local dtype contracts.
     """
     operands = (("dst_data", dst_data), ("dst_idx", dst_idx), ("src", src))

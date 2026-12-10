@@ -485,6 +485,15 @@ def test_topk_rv_codegen(local, rows):
     assert "rvt_gather(" in source and "tpu_hau_sort_natural_index(" not in source
 
 
+def test_topk_explicit_workspace_on_bm1690e_tpukernel():
+    source = tilelang.lower(
+        topk_kernel(local=True, rows=65, reuse=True),
+        target="tpu -mcpu=bm1690e -tpu-programming-model=tpukernel",
+        runtime_mode="cmodel",
+    ).kernel_source
+    assert source.count("tl_bm1690e_topk(") == 3  # one definition, two calls
+
+
 def _topk_buffers(length=33, k=7):
     from tilelang import tvm
 
