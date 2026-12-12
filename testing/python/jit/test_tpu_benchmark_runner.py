@@ -4,14 +4,48 @@ import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from benchmark.tpu_ops.build import command
 from tpu_benchmark import run
 from tpu_benchmark.catalog import workloads
 from tpu_benchmark.reporting.__main__ import board_blocks, measure, render
 from tpu_benchmark.run.device_timing import validate_device_samples
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_native_runner_waits_for_reference_check(tmp_path, approve):
+    # Exercise the actual parent process and its socket without a TPU runtime.
+    worker = """
+import os
+from pathlib import Path
+Path("first").write_bytes(b"result")
+os.write(0, b"?")
+if os.read(0, 1) == b"Y":
+    Path("warmup").touch()
+    print("measured")
+"""
+
+    def validate():
+        assert (tmp_path / "first").read_bytes() == b"result"
+        assert not (tmp_path / "warmup").exists()
+        return approve
+
+    args = [sys.executable, "-c", worker]
+    if approve:
+        assert "measured" in command(args, tmp_path, "run", timeout=5, validate=validate)
+    else:
+        with pytest.raises(ValueError, match="not approved"):
+            command(args, tmp_path, "run", timeout=5, validate=validate)
+    assert (tmp_path / "warmup").exists() is approve
+
+
+def test_native_runner_cannot_skip_validation(tmp_path):
+    with pytest.raises(RuntimeError, match="missing native validation request"):
+        command([sys.executable, "-c", "pass"], tmp_path, "run", timeout=5, validate=lambda: True)
 
 
 def test_device_samples_cover_the_whole_multicore_launch():

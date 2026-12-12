@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -15,7 +16,40 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def command(args, cwd, name, timeout=180):
+def _validated_run(args, cwd, log, timeout, validate):
+    """Keep the module and buffers resident while Python checks the first output."""
+    deadline = time.monotonic() + timeout
+    parent, child = socket.socketpair()
+    with parent, child, subprocess.Popen(args, cwd=cwd, stdin=child, stdout=log,
+                                         stderr=subprocess.STDOUT) as process:
+        child.close()
+        parent.settimeout(timeout)
+        try:
+            try:
+                ready = parent.recv(1)
+            except TimeoutError as exc:
+                raise subprocess.TimeoutExpired(args, timeout) from exc
+            if ready == b"?":
+                if validate() is not True:
+                    raise ValueError("first output was not approved")
+                parent.sendall(b"Y")
+            elif ready:
+                raise RuntimeError("unexpected native validation request")
+        finally:
+            # EOF cancels warmup on validation errors. Give the runner a chance
+            # to release device resources before enforcing the command timeout.
+            parent.close()
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        if not ready and process.returncode == 0:
+            raise RuntimeError("missing native validation request")
+        return process
+
+
+def command(args, cwd, name, timeout=180, *, validate=None):
     args = list(map(str, args))
     started = time.monotonic()
     with (Path(cwd) / "commands.jsonl").open("a") as log:
@@ -24,13 +58,11 @@ def command(args, cwd, name, timeout=180):
             "\n")
     try:
         with (Path(cwd) / (name + ".log")).open('w') as live_log:
-            result = subprocess.run(
-                args,
-                cwd=cwd,
-                text=True,
-                stdout=live_log,
-                stderr=subprocess.STDOUT,
-                timeout=timeout)
+            if validate is None:
+                result = subprocess.run(
+                    args, cwd=cwd, text=True, stdout=live_log, stderr=subprocess.STDOUT, timeout=timeout)
+            else:
+                result = _validated_run(args, cwd, live_log, timeout, validate)
     except subprocess.TimeoutExpired:
         with (Path(cwd) / "commands.jsonl").open("a") as log:
             log.write(

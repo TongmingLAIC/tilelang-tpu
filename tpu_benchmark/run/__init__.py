@@ -91,6 +91,10 @@ def result_check(contract, expected, actual, *, exact=False):
     return {"passed": all(row["passed"] for row in checked.values()), "outputs": checked}
 
 
+class InitialOutputMismatch(ValueError):
+    """The first resident launch failed the registered numerical contract."""
+
+
 def run_worker(args):
     import torch
 
@@ -130,12 +134,26 @@ def run_worker(args):
                       "identity_sha256", "input_sha256", "reference_sha256")
             if prior["status"] != "passed" or any(result[field] != prior[field] for field in fields):
                 raise RuntimeError("PCIe requires the matching correctness receipt")
+        exact = case["family"] == "row_gather"
+
+        def validate_first(outputs):
+            # Kernel output buffers follow the registered output order. Undo
+            # physical flattening before applying the usual per-output checks.
+            result["phase"] = "numerical"
+            actual = {name: tensor.view(shape) for (name, (shape, _)), tensor in
+                      zip(contract.items(), outputs, strict=True)}
+            result["initial"] = result_check(contract, ref, actual, exact=exact)
+            if not result["initial"]["passed"]:
+                raise InitialOutputMismatch("first launch failed reference validation")
+            result["phase"] = "measurement"
+            return True
+
         native = None
         if scope in ("resident", "device"):
             n = args.resident_warmups if prior else 0
             r = args.resident_repeats if prior else 0
             native = ResidentCall(case, args.runtime, destination, n, r, args.backend,
-                                  device_timing=scope == "device")
+                                  device_timing=scope == "device", validate=validate_first if prior else None)
         src = prior.get("sources") if prior and not native else None
 
         def call():
@@ -146,9 +164,8 @@ def run_worker(args):
         first = call()
         result["dispatches_per_call"] = engine.dispatches
         result["phase"] = "numerical"
-        exact = case["family"] == "row_gather"
-        initial = result_check(contract, ref, first, exact=exact)
-        result["initial"] = initial
+        checked = result_check(contract, ref, first, exact=exact)
+        result.setdefault("initial", checked)
         if native:
             result["artifact"] = native.build
             if prior and native.build["validated_sources"] != prior["artifact"]["validated_sources"]:
@@ -157,7 +174,7 @@ def run_worker(args):
             result["sources"] = engine.source_hashes()
             if prior and result["sources"] != src:
                 raise RuntimeError("PCIe stage set differs from CModel")
-        if not initial["passed"]:
+        if not checked["passed"]:
             result["status"] = "wrong_output"
             return 1
         if prior:
@@ -165,7 +182,7 @@ def run_worker(args):
             result["warmups"] = args.resident_warmups if native else args.complete_warmups
             if native:
                 samples = native.samples
-                final = initial  # ResidentCall verifies its separate first and last device reads.
+                final = checked
                 if scope == "device":
                     result["device_timing"] = native.timing
             else:
@@ -189,6 +206,9 @@ def run_worker(args):
             return 1
         result.update(status="passed", phase="finished")
         return 0
+    except InitialOutputMismatch as error:
+        result.update(status="wrong_output", error=str(error))
+        return 1
     except NotImplementedError as error:
         result.update(status="unsupported", error=str(error))
         return 1

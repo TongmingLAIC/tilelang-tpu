@@ -24,7 +24,11 @@ def tensor_bytes(tensor):
 
 
 class ResidentCall:
-    def __init__(self, case, runtime, directory, warmups, repeats, backend, *, device_timing=False):
+    def __init__(self, case, runtime, directory, warmups, repeats, backend, *, device_timing=False,
+                 validate=None):
+        if (warmups or repeats) and validate is None:
+            raise ValueError("repeated launches require a first-output validator")
+        self.validate = validate
         self.case = case
         self.backend = backend
         self.runtime = runtime
@@ -73,9 +77,35 @@ class ResidentCall:
             names[len(inputs):len(inputs)] = [f"@workspace {entry['bytes']}\n" for entry in scratch]
         manifest = directory / "buffers.txt"
         manifest.write_text("".join(names))
+
+        def load_outputs(suffix):
+            for index, tensor in enumerate((*inputs, *outputs)):
+                stem = directory / f"tensor_{index}.bin"
+                path = stem.with_suffix(f".bin.{suffix}")
+                if path.stat().st_size != tensor.numel() * tensor.element_size():
+                    raise ValueError("native output size changed")
+                if index < len(inputs):
+                    if digest(stem) != digest(path):
+                        raise ValueError(f"native input buffer {index} was modified")
+                else:
+                    if suffix == "final" and digest(stem.with_suffix(".bin.out")) != digest(path):
+                        raise ValueError("native result changed between first and last launch")
+                    bits = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.uint8)
+                    tensor.copy_(bits.view(tensor.dtype).reshape(tensor.shape))
+
+        def check_first():
+            load_outputs("out")
+            return self.validate(outputs)
+
         try:
-            log = command([directory / "runner", directory / "module.so", manifest, self.warmups, self.repeats],
-                          directory, "native-run", timeout=160)
+            args = [directory / "runner", directory / "module.so", manifest, self.warmups, self.repeats]
+            if self.validate is not None:
+                args.append("--validate")
+            log = command(args, directory, "native-run", timeout=160,
+                          validate=check_first if self.validate is not None else None)
+            if self.validate is None:
+                load_outputs("out")
+            load_outputs("final")
             if self.device_timing:
                 if self.runtime == "pcie":
                     stamps, samples = DEVICE_TIMING.search(log), DEVICE_SAMPLES.search(log)
@@ -90,22 +120,6 @@ class ResidentCall:
                 self.samples = json.loads(match[1])
                 if len(self.samples) != self.repeats:
                     raise RuntimeError("native timing receipt has the wrong sample count")
-            for index, tensor in enumerate((*inputs, *outputs)):
-                stem = directory / f"tensor_{index}.bin"
-                first = stem.with_suffix(".bin.out")
-                last = stem.with_suffix(".bin.final")
-                expected_bytes = tensor.numel() * tensor.element_size()
-                if any(p.stat().st_size != expected_bytes for p in (first, last)):
-                    raise ValueError("native output size changed")
-                if digest(first) != digest(last):
-                    raise ValueError("native result changed between first and last launch")
-                if index < len(inputs):
-                    if digest(stem) != digest(last):
-                        raise ValueError(f"native input buffer {index} was modified")
-                else:
-                    # Materialize owned writable memory before wrapping the returned bytes.
-                    bits = torch.frombuffer(bytearray(last.read_bytes()), dtype=torch.uint8)
-                    tensor.copy_(bits.view(tensor.dtype).reshape(tensor.shape))
         finally:
             for path in directory.glob("tensor_*.bin*"):
                 path.unlink()

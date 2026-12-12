@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 tpuRtStream_t stream = nullptr;
 tpuRtKernelModule_t tpu_module = nullptr;
@@ -106,6 +107,14 @@ int main(int argc, char **argv) {
                              group_count(), core_count(), stream), "launch");
       check(tpuRtStreamSynchronize(stream), "synchronize");
     };
+    auto release = [&]() {
+#ifdef BENCH_DEVICE_CLOCK
+      check(tpuRtFree(&clock_buffer, 0), "clock buffer free");
+#endif
+      for (auto ptr : device) check(tpuRtFree(&ptr, 0), "free");
+      check(tpuRtKernelUnloadModule(tpu_module, stream), "unload");
+      check(tpuRtStreamDestroy(stream), "stream destroy");
+    };
     // A numerical run always precedes warmup and measurements.
     fprintf(stderr, "TPU_BENCH_PHASE=numerical_launch\n");
     heartbeat();
@@ -117,6 +126,17 @@ int main(int argc, char **argv) {
       std::ofstream file(filenames[i] + ".out", std::ios::binary);
       file.write(host[i].data(), host[i].size());
       if (!file) throw std::runtime_error("output write");
+    }
+    if (argc > 5 && std::string(argv[5]) == "--validate") {
+      // The parent supplies a duplex socket on stdin. All .out files are
+      // closed before Python reads them. Only explicit approval permits reuse.
+      fprintf(stderr, "TPU_BENCH_PHASE=validation\n");
+      heartbeat();
+      char reply = 0;
+      if (write(STDIN_FILENO, "?", 1) != 1 || read(STDIN_FILENO, &reply, 1) != 1 || reply != 'Y') {
+        release();
+        throw std::runtime_error("first output was not approved");
+      }
     }
     fprintf(stderr, "TPU_BENCH_PHASE=warmup\n");
     for (int i = 0; i < warmup; ++i) { heartbeat(); launch(); }
@@ -193,7 +213,7 @@ int main(int argc, char **argv) {
 #endif
     for (size_t i=0; i<times.size(); ++i) printf("%s%.9f", i ? "," : "", times[i]);
     printf("]\n");
-    if (argc>5 && std::stoi(argv[5])==1) {
+    if (argc > 5 && std::string(argv[5]) == "1") {
       auto handle=tpudnnHandleFromStream(0,stream,tpu_module);
       if (!handle) throw std::runtime_error("profile handle");
       check(tpudnnEnableProfile(handle,1000000,0),"profile enable");
@@ -202,12 +222,7 @@ int main(int argc, char **argv) {
       check(tpudnnDisableProfile(handle),"profile disable");
       tpudnnDestroy(handle);
     }
-#ifdef BENCH_DEVICE_CLOCK
-    check(tpuRtFree(&clock_buffer, 0), "clock buffer free");
-#endif
-    for (auto ptr : device) check(tpuRtFree(&ptr, 0), "free");
-    check(tpuRtKernelUnloadModule(tpu_module, stream), "unload");
-    check(tpuRtStreamDestroy(stream), "stream destroy");
+    release();
     return 0;
   } catch (const std::exception &error) {
     fprintf(stderr, "TPU_BENCH_ERROR=%s\n", error.what());
