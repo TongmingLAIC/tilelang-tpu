@@ -81,7 +81,7 @@ def run(engine, s, x):
     y = torch.empty((b, co, oh, ow), dtype=dtype)
     args = (b, ci, co, h, w, kh, kw, stride, pad, groups, common.TYPE_NAMES[dtype])
     engine.launch("conv2d", args,
-                  (x["x"].view(1, b * ci, h, w), x["w"].view(co, -1)),
+                  (x["x"].reshape(1, b * ci, h, w), x["w"].reshape(co, -1)),
                   (y.view(1, b * co, oh, ow),),
                   workspace=(((1, b * ci, ph, pw), dtype), ((kh * kw * co, in_group), dtype)))
     return {"y": y}

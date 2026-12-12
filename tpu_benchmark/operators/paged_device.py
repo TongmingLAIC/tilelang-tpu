@@ -3,6 +3,7 @@ import torch
 import tilelang.language as T
 
 from . import common
+from .attention import fp16_value_product
 
 
 def _tile_width(page, capacity):
@@ -38,9 +39,10 @@ def decode(batch, q_heads, kv_heads, depth, second_depth, page, pages, capacity,
             copy_page(K, KS, pid, p * page, head, depth)
             copy_page(V, VS, pid, p * page, head, second_depth)
         if partial and page > 1:
-            if valid % page > 0:
+            tail = valid % page
+            if tail > 0:
                 pid = T.ppl_read_i32(Pages, batch_id, (begin + valid) // page) % pages
-                for r in T.serial(valid % page):
+                for r in T.serial(tail):
                     slot = valid // page * page + r
                     T.ppl_copy(K[pid * page + r:pid * page + r + 1, head * depth:head * depth + depth],
                                KS[slot, 0])
@@ -91,13 +93,16 @@ def decode(batch, q_heads, kv_heads, depth, second_depth, page, pages, capacity,
         T.ppl_div(factor, old_total, denom)
         T.ppl_mul(weighted, weighted, factor)
         T.ppl_div(scores, scores, denom)
-        prob = T.alloc_shared((group, tile), dtype)
         product = T.alloc_shared((group, depth), "float32")
-        T.ppl_copy(scores, prob)
-        if latent:
-            T.ppl_gemm(prob, k, product, accumulate=False)
+        if dtype == "float16" and not latent:
+            fp16_value_product(scores, v, product, group, tile, depth)
         else:
-            T.ppl_gemm(prob, v, product, accumulate=False)
+            prob = T.alloc_shared((group, tile), dtype)
+            T.ppl_copy(scores, prob)
+            if latent:
+                T.ppl_gemm(prob, k, product, accumulate=False)
+            else:
+                T.ppl_gemm(prob, v, product, accumulate=False)
         T.ppl_add(weighted, weighted, product)
 
     @T.macro
@@ -177,12 +182,12 @@ def _run(engine, s, x, latent):
     scale = s.get("scale", 192 ** -0.5) if latent else depth ** -0.5
     args = (batch, heads, kv_heads, depth, second_depth, page_size, page_count, capacity,
             common.TYPE_NAMES[q.dtype], scale, latent)
-    inputs = [q.view(-1, depth)]
+    inputs = [q.reshape(-1, depth)]
     if latent:
-        inputs.append(x["qr"].view(-1, second_depth))
-    inputs.extend((k.view(page_count * page_size, -1), v.view(page_count * page_size, -1),
+        inputs.append(x["qr"].reshape(-1, second_depth))
+    inputs.extend((k.reshape(page_count * page_size, -1), v.reshape(page_count * page_size, -1),
                    table, lengths.view(batch, 1)))
-    result = torch.empty_like(q)
+    result = torch.empty_like(q, memory_format=torch.contiguous_format)
     engine.launch("paged_attention", args, tuple(inputs), (result.view(-1, depth),),
                   workspace=(((tile, depth), q.dtype), ((tile, second_depth), q.dtype),
                              ((heads // kv_heads, 2 * tile), torch.float32)))

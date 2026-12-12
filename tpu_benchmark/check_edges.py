@@ -13,6 +13,11 @@ from .operators.reference import fixtures, reference
 DIAGNOSTICS = {
     "gdn": ("gdn", "bf16_state_fp32", dict(B=2, T=4, Hk=1, Hv=2, Dk=16, Dv=7)),
     "paged": ("paged_decode", "fp16", dict(Hq=4, Hkv=2, D=16, P=4, lengths=[3, 9], locality="scrambled")),
+    "decode_small_weights": ("paged_decode", "fp16", dict(Hq=2, Hkv=1, D=16, P=16, lengths=[513],
+                                                          locality="scrambled")),
+    "prefill_small_weights": ("gqa_prefill", "fp16", dict(Hq=2, Hkv=1, D=16, Lq=3, Lk=513,
+                                                           mask="causal_suffix")),
+    "conv": ("conv2d", "fp16", dict(B=2, Ci=6, Co=10, H=5, W=7, R=3, S=3, stride=1, pad=1, groups=2)),
     "csa": ("csa_decode", "bf16", dict(H=4, D=16, Hi=3, Di=16, C=17, S=2, K=4, W=4,
                                     mode="reindex", locality="uniform", A=10)),
     "msa": ("msa_prefill", "bf16", dict(Lq=4, Lk=13, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
@@ -44,6 +49,47 @@ def check_indexing(engine):
     else:
         raise AssertionError("invalid row index accepted")
     return ["odd_packed_k_tail", "gather_repeated_and_invalid_rows"]
+
+
+def check_small_probabilities(engine):
+    # exp(-18) rounds to zero in FP16, but the other values collectively
+    # contribute about 0.008. Include a partial second tile and a causal tail.
+    for name in ("decode_small_weights", "prefill_small_weights"):
+        family = DIAGNOSTICS[name][0]
+        s, x = case(name)
+        x["q"].zero_()
+        x["q"][..., 0] = 4
+        x["k"].zero_()
+        first = int(x["pages"][0, 0]) if "pages" in x else 0
+        # The second case reaches the smallest positive FP16 output. A fixed
+        # scale on the rounding residual would still lose this contribution.
+        for gap, value in ((18, 1024), (34, 65504)):
+            x["k"][..., 0] = -gap
+            x["v"].fill_(value)
+            x["k"][first, 0].zero_()
+            x["v"][first, 0].zero_()
+            expected = reference(family, s, x)["o"]
+            actual = run_operator(engine, family, s, x)["o"]
+            assert expected.min() > 0
+            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0)
+
+
+def check_input_layouts(engine):
+    for name, keys in (("conv", ("x", "w")), ("paged", ("q", "k", "v")),
+                       ("prefill_small_weights", ("q",)), ("msa", ("q", "k", "v", "qi")),
+                       ("gdn", ("initial",)), ("mhc", ("x", "r"))):
+        family = DIAGNOSTICS[name][0]
+        s, x = case(name)
+        expected = run_operator(engine, family, s, x)
+        for key in keys:
+            value = x[key]
+            if name == "conv":
+                x[key] = value.contiguous(memory_format=torch.channels_last)
+            else:
+                x[key] = value.transpose(0, 1).contiguous().transpose(0, 1)
+            assert not x[key].is_contiguous()
+        actual = run_operator(engine, family, s, x)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def check_state_and_attention(engine):
@@ -172,7 +218,9 @@ def main():
     check_msa_local_block(engine)
     check_mhc_coefficients(engine)
     check_add_rmsnorm(engine)
-    passed = ["msa_local_block", "mhc_coefficients", "add_rmsnorm_outputs",
+    check_small_probabilities(engine)
+    check_input_layouts(engine)
+    passed = ["msa_local_block", "mhc_coefficients", "add_rmsnorm_outputs", "small_probabilities", "input_layouts",
               *check_indexing(engine), *check_state_and_attention(engine)]
     print("EDGE_RESULT " + json.dumps({"model": args.backend, "passed": passed,
                                        "sources": engine.source_hashes()}))

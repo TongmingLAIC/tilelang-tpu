@@ -3,6 +3,7 @@ import torch
 import tilelang.language as T
 
 from . import common
+from .attention import fp16_value_product
 
 
 def prefill(q_heads, kv_heads, q_len, kv_len, depth, dtype, causal):
@@ -38,20 +39,17 @@ def prefill(q_heads, kv_heads, q_len, kv_len, depth, dtype, causal):
         T.ppl_exp(scores, work_a, work_b, coeff)
         T.ppl_reduce_sum(scores, denominator, dim=1)
 
-        # Normalize before the BF16 value product so large finite values do
-        # not overflow its FP32 accumulator. With FP16 values the accumulator
-        # has ample range; delaying normalization preserves small weights.
-        weights = T.alloc_shared((rows, kv_len), dtype)
+        T.ppl_div(scores, scores, denominator)
         values = T.alloc_shared((kv_len, depth), dtype)
         product = T.alloc_shared((rows, depth), "float32")
         out = T.alloc_shared((rows, depth), dtype)
-        if dtype == "bfloat16":
-            T.ppl_div(scores, scores, denominator)
-        T.ppl_copy(scores, weights)
         T.ppl_copy(V[head // group * kv_len, 0], values)
-        T.ppl_gemm(weights, values, product, accumulate=False)
         if dtype == "float16":
-            T.ppl_div(product, product, denominator)
+            fp16_value_product(scores, values, product, rows, kv_len, depth)
+        else:
+            weights = T.alloc_shared((rows, kv_len), dtype)
+            T.ppl_copy(scores, weights)
+            T.ppl_gemm(weights, values, product, accumulate=False)
         T.ppl_copy(product, out)
         T.ppl_copy(out, Out[head * q_len + start, 0])
 
@@ -101,9 +99,9 @@ def run(engine, s, x):
     kv_heads, kv_len, _ = k.shape
     causal = s["mask"] == "causal_suffix"
     args = (q_heads, kv_heads, q_len, kv_len, depth, common.TYPE_NAMES[q.dtype], causal)
-    output = torch.empty_like(q)
+    output = torch.empty_like(q, memory_format=torch.contiguous_format)
     workspace = (((1, 2 * kv_len), torch.float32), ((q_len, kv_len), torch.float32)) if causal else ()
-    engine.launch("gqa_prefill", args, (q.view(-1, depth), k.view(-1, depth), v.view(-1, depth)),
+    engine.launch("gqa_prefill", args, (q.reshape(-1, depth), k.reshape(-1, depth), v.reshape(-1, depth)),
                   (output.view(-1, depth),), workspace=workspace)
     return {"o": output}
 

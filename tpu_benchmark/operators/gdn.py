@@ -101,7 +101,7 @@ def run(engine, s, x):
     batch, tokens, key_heads, dk = q.shape
     value_heads, dv = v.shape[-2:]
     output = torch.empty_like(v, memory_format=torch.contiguous_format)
-    state = torch.empty_like(initial)
+    state = torch.empty_like(initial, memory_format=torch.contiguous_format)
     args = (batch, tokens, key_heads, value_heads, dk, dv, common.TYPE_NAMES[q.dtype])
     engine.launch("gdn", args,
                   (q.reshape(1, 1, batch * tokens, key_heads * dk),

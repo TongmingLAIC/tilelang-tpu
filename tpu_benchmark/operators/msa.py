@@ -205,14 +205,14 @@ def run(engine, s, x):
     keep = max(1, min(limit - 1, previous))
     capacity = min(limit, previous + 1) * block
     q = x["q"]
-    out = torch.empty_like(q)
+    out = torch.empty_like(q, memory_format=torch.contiguous_format)
     indices = torch.empty((lq, hkv, limit), dtype=torch.int32)
     scratch = (((lq, max(previous, 1)), torch.float32), ((keep,), torch.int32), ((keep,), torch.int32),
                ((keep,), torch.int32), ((hq // hkv, 2 * capacity), torch.float32),
                ((capacity, d), q.dtype), ((capacity, d), q.dtype))
     engine.launch("msa_prefill", (lq, lk, hq, hkv, d, di, block, limit, common.TYPE_NAMES[q.dtype]),
-                  (q.view(hq, lq * d), x["k"].view(hkv * lk, d), x["v"].view(hkv * lk, d),
-                   x["qi"].view(lq, hkv * di), x["ki"]), (out.view(hq, lq * d), indices.view(lq * hkv, limit)),
+                  (q.reshape(hq, lq * d), x["k"].reshape(hkv * lk, d), x["v"].reshape(hkv * lk, d),
+                   x["qi"].reshape(lq, hkv * di), x["ki"]), (out.view(hq, lq * d), indices.view(lq * hkv, limit)),
                   workspace=scratch)
     return {"o": out, "indices": indices}
 

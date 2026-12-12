@@ -67,11 +67,11 @@ def mhc(tokens, streams, width, tile):
 def run(engine, s, x):
     tokens, streams, width = x["x"].shape
     z = torch.empty_like(x["u"])
-    y = torch.empty_like(x["x"])
+    y = torch.empty_like(x["x"], memory_format=torch.contiguous_format)
     engine.launch(
         "mhc", (tokens, streams, width, 512),
-        (x["x"].view(tokens * streams, width), x["u"], x["a"],
-         x["r"].view(tokens * streams, streams), x["b"]),
+        (x["x"].reshape(tokens * streams, width), x["u"], x["a"],
+         x["r"].reshape(tokens * streams, streams), x["b"]),
         (z, y.view(tokens * streams, width)),
     )
     return {"z": z, "y": y}
