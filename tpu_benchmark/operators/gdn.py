@@ -1,89 +1,118 @@
-"""Gated Delta Network recurrence.
-
-State ``S`` is FP32 per request and value head. Step ``t`` applies
-``S = alpha[t] * S`` then ``S = S + beta[t] * (v[t] - S @ k[t]) ⊗ k[t]``, and emits
-``S @ q[t]``. One launch covers ``heads * dv`` independent states, batched over as many
-heads as fit the per-launch row budget. The final state is returned so a later call can
-continue the same recurrence.
-"""
+"""Gated Delta Network with FP32 state carried across the complete token sequence."""
 import torch
 import tilelang.language as T
 
 from . import common
 
 
-def gdn(heads, tokens, dk, dv):
-    @T.prim_func
-    def kernel(Q: T.Tensor((heads * tokens, dk), "float32"), K: T.Tensor((heads * tokens, dk), "float32"),
-               V: T.Tensor((heads * tokens, dv, 1), "float32"),
-               A: T.Tensor((heads * tokens, 1), "float32"), B: T.Tensor((heads * tokens, 1), "float32"),
-               S: T.Tensor((heads * dv, dk), "float32"), O: T.Tensor((heads * tokens, dv, 1), "float32"),
-               End: T.Tensor((heads * dv, dk), "float32")):
-        with T.Kernel(dv, heads, is_cpu=True) as (row, head):
-            state = T.alloc_shared((1, dk), "float32")
-            q = T.alloc_shared((1, dk), "float32")
-            k = T.alloc_shared((1, dk), "float32")
-            v = T.alloc_shared((1, 1), "float32")
-            a = T.alloc_shared((1, 1), "float32")
-            b = T.alloc_shared((1, 1), "float32")
-            total = T.alloc_shared((1, 1), "float32")
-            dot = T.alloc_shared((1, dk), "float32")
-            T.ppl_copy(S[head * dv + row, 0], state)
-            for i in T.serial(tokens):
-                index = head * tokens + i
-                T.ppl_copy(Q[index, 0], q)
-                T.ppl_copy(K[index, 0], k)
-                T.ppl_copy(V[index:index + 1, row:row + 1, 0:1], v)
-                T.ppl_copy(A[index, 0], a)
-                T.ppl_copy(B[index, 0], b)
-                T.ppl_mul(state, state, a)
-                T.ppl_mul(dot, state, k)
-                T.ppl_reduce_sum(dot, total, dim=1)
-                T.ppl_subtract(v, v, total)
-                T.ppl_mul(v, v, b)
-                T.ppl_mul(dot, k, v)
-                T.ppl_add(state, state, dot)
-                T.ppl_mul(dot, state, q)
-                T.ppl_reduce_sum(dot, total, dim=1)
-                T.ppl_copy(total, O[index:index + 1, row:row + 1, 0:1])
-            T.ppl_copy(state, End[head * dv + row, 0])
+def replicate_rows(rows):
+    """Copy row zero to all value rows using disjoint, doubling device DMA transfers."""
+    if rows == 1:
+        @T.macro
+        def expand(table):
+            T.evaluate(0)
+    else:
+        prefix = 1 << ((rows - 1).bit_length() - 1)
+        expand_prefix = replicate_rows(prefix)
 
+        @T.macro
+        def expand(table):
+            expand_prefix(table)
+            T.ppl_copy(table[:, :rows - prefix, :, :], table[:, prefix:rows, :, :])
+    return expand
+
+
+def gdn(batch, tokens, key_heads, value_heads, dk, dv, dtype):
+    group = value_heads // key_heads
+    expand = replicate_rows(dv)
+
+    @T.macro
+    def load_fp32(src, local):
+        if dtype == "float32":
+            T.ppl_copy(src, local)
+        else:
+            raw = T.alloc_shared(local.shape, dtype)
+            T.ppl_copy(src, raw)
+            T.ppl_copy(raw, local)
+
+    @T.prim_func
+    def kernel(Q: T.Tensor((1, 1, batch * tokens, key_heads * dk), dtype),
+               K: T.Tensor((1, 1, batch * tokens, key_heads * dk), dtype),
+               V: T.Tensor((batch * tokens * value_heads, dv, 1, 1), dtype),
+               A: T.Tensor((1, 1, batch * tokens, value_heads), "float32"),
+               B: T.Tensor((1, 1, batch * tokens, value_heads), "float32"),
+               S: T.Tensor((batch * value_heads * dv, dk), "float32"),
+               QK: T.Tensor((1, dv, tokens, 2 * dk), dtype),
+               AB: T.Tensor((1, dv, tokens, 2), "float32"),
+               O: T.Tensor((batch * tokens * value_heads, dv, 1, 1), dtype),
+               End: T.Tensor((batch * value_heads * dv, dk), "float32")):
+        with T.Kernel(1, is_cpu=True):
+            for h in T.serial(batch * value_heads):
+                request = h // value_heads
+                vh = h % value_heads
+                kh = vh // group
+                # Lay out the shared key head and both gates across value rows.
+                T.ppl_copy(Q[0, 0, request * tokens:(request + 1) * tokens, kh * dk:(kh + 1) * dk],
+                           QK[0, 0, :, :dk])
+                T.ppl_copy(K[0, 0, request * tokens:(request + 1) * tokens, kh * dk:(kh + 1) * dk],
+                           QK[0, 0, :, dk:])
+                T.ppl_copy(A[0, 0, request * tokens:(request + 1) * tokens, vh:vh + 1], AB[0, 0, :, :1])
+                T.ppl_copy(B[0, 0, request * tokens:(request + 1) * tokens, vh:vh + 1], AB[0, 0, :, 1:])
+                expand(QK)
+                expand(AB)
+
+                state = T.alloc_shared((dv, dk), "float32")
+                q = T.alloc_shared((dv, dk), "float32")
+                k = T.alloc_shared((dv, dk), "float32")
+                product = T.alloc_shared((dv, dk), "float32")
+                value = T.alloc_shared((dv, 1), "float32")
+                a = T.alloc_shared((dv, 1), "float32")
+                b = T.alloc_shared((dv, 1), "float32")
+                total = T.alloc_shared((dv, 1), "float32")
+                T.ppl_copy(S[h * dv, 0], state)
+                for t in T.serial(tokens):
+                    row = (request * tokens + t) * value_heads + vh
+                    load_fp32(QK[0, :, t:t + 1, :dk], q)
+                    load_fp32(QK[0, :, t:t + 1, dk:], k)
+                    T.ppl_copy(AB[0, :, t:t + 1, :1], a)
+                    T.ppl_copy(AB[0, :, t:t + 1, 1:], b)
+                    load_fp32(V[row, :, :, :], value)
+                    T.ppl_mul(state, state, a)
+                    T.ppl_mul(product, state, k)
+                    T.ppl_reduce_sum(product, total, dim=1)
+                    T.ppl_subtract(value, value, total)
+                    T.ppl_mul(value, value, b)
+                    T.ppl_mul(product, k, value)
+                    T.ppl_add(state, state, product)
+                    T.ppl_mul(product, state, q)
+                    T.ppl_reduce_sum(product, total, dim=1)
+                    if dtype == "float32":
+                        T.ppl_copy(total, O[row, :, :, :])
+                    else:
+                        raw = T.alloc_shared((dv, 1), dtype)
+                        T.ppl_copy(total, raw)
+                        T.ppl_copy(raw, O[row, :, :, :])
+                T.ppl_copy(state, End[h * dv, 0])
     return kernel
 
 
 def run(engine, s, x):
-    q, k, v, alpha, beta, initial = (x[name] for name in ("q", "k", "v", "alpha", "beta", "initial"))
-    b, t, hk, dk = q.shape
-    hv, dv = v.shape[-2:]
-    heads = b * hv
-    q, k = (a.repeat_interleave(hv // hk, dim=2).transpose(1, 2).reshape(heads, t, dk)
-            for a in (q, k))
-    values = v.transpose(1, 2).reshape(heads, t, dv)
-    alpha, beta = (a.transpose(1, 2).reshape(heads, t) for a in (alpha, beta))
-    initial = initial.reshape(heads, dv, dk)
-    output = torch.empty((heads, t, dv), dtype=v.dtype)
-    state = torch.empty_like(initial)
-    rows_per_launch = max(1, 4096 // t)
-    step = min(dv, rows_per_launch)
-    for row in range(0, dv, step):
-        rows = slice(row, row + step)
-        count = min(step, dv - row)
-        head_step = rows_per_launch // count
-        for head in range(0, heads, head_step):
-            group = slice(head, head + head_step)
-            n = min(head_step, heads - head)
-            args = (q[group].reshape(n * t, dk), k[group].reshape(n * t, dk),
-                    values[group, :, rows].reshape(n * t, count, 1),
-                    alpha[group].reshape(n * t, 1), beta[group].reshape(n * t, 1),
-                    initial[group, rows].reshape(n * count, dk))
-            result = torch.empty((n * t, count, 1), dtype=torch.float32)
-            final = torch.empty((n * count, dk), dtype=torch.float32)
-            engine.launch("gdn", (n, t, dk, count),
-                          tuple(a.float().contiguous() for a in args), (result, final))
-            output[group, :, rows] = result.reshape(n, t, count).to(v.dtype)
-            state[group, rows] = final.reshape(n, count, dk)
-    return {"o": output.view(b, hv, t, dv).transpose(1, 2).contiguous(),
-            "state": state.view(b, hv, dv, dk)}
+    q, k, v, a, b, initial = (x[key] for key in ("q", "k", "v", "alpha", "beta", "initial"))
+    batch, tokens, key_heads, dk = q.shape
+    value_heads, dv = v.shape[-2:]
+    output = torch.empty_like(v, memory_format=torch.contiguous_format)
+    state = torch.empty_like(initial, memory_format=torch.contiguous_format)
+    args = (batch, tokens, key_heads, value_heads, dk, dv, common.TYPE_NAMES[q.dtype])
+    engine.launch("gdn", args,
+                  (q.reshape(1, 1, batch * tokens, key_heads * dk),
+                   k.reshape(1, 1, batch * tokens, key_heads * dk), v.reshape(-1, dv, 1, 1),
+                   a.reshape(1, 1, batch * tokens, value_heads),
+                   b.reshape(1, 1, batch * tokens, value_heads),
+                   initial.reshape(-1, dk)),
+                  (output.view(-1, dv, 1, 1), state.view(-1, dk)),
+                  workspace=(((1, dv, tokens, 2 * dk), q.dtype),
+                             ((1, dv, tokens, 2), a.dtype)))
+    return {"o": output, "state": state}
 
 
 common.PROGRAMS["gdn"] = gdn

@@ -16,6 +16,11 @@ BACKENDS = ("tpukernel", "rv")
 PROGRAMS = {}
 
 
+def initialize_output(buffer):
+    sentinel = float("nan") if buffer.is_floating_point() else torch.iinfo(buffer.dtype).min
+    buffer.fill_(sentinel)
+
+
 def build(method, arguments):
     """Return the TileLang PrimFunc registered for ``method``."""
     return PROGRAMS[method](*arguments)
@@ -69,12 +74,15 @@ class Engine:
         self.dispatch = dispatch
         self.schedule = schedule
 
-    def launch(self, method, arguments, inputs, outputs):
+    def launch(self, method, arguments, inputs, outputs, *, workspace=()):
         key = (method, arguments)
         if self.dispatch is not None:
             if self.dispatches:
                 raise RuntimeError("a resident workload must issue exactly one kernel")
-            self.dispatch(method, arguments, inputs, outputs)
+            if workspace:
+                self.dispatch(method, arguments, inputs, outputs, workspace=workspace)
+            else:
+                self.dispatch(method, arguments, inputs, outputs)
             self.dispatches += 1
             return
         if key not in self.compiled:
@@ -92,8 +100,9 @@ class Engine:
             self.compiled[key] = kernel
         if self.runtime == "cmodel":
             for output in outputs:
-                output.fill_(float("nan"))
-        self.compiled[key](*inputs, *outputs)
+                initialize_output(output)
+        scratch = [torch.empty(shape, dtype=dtype) for shape, dtype in workspace]
+        self.compiled[key](*inputs, *scratch, *outputs)
         self.dispatches += 1
 
     def source_hashes(self):

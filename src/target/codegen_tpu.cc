@@ -116,6 +116,30 @@ std::string CodeGenTileLangTPU::Finish() {
               << "    global_addr_t addr;\n"
               << "    bool default_stride;\n"
               << "} __tilelang_tpu_tensor_info;\n\n";
+  if (uses_mutable_metadata_) {
+    // The control CPU and tensor DMA share GMEM but have distinct cache views.
+    // All addresses passed to SDK cache maintenance are device addresses.
+    decl_stream << R"(
+static inline int32_t __tilelang_load_i32(global_addr_t addr) {
+#ifndef USING_CMODEL
+  tpu_invalidate_cache(addr, sizeof(int32_t));
+#endif
+  return *(volatile int32_t*)tpu_global_mem_addr(addr);
+}
+static inline void __tilelang_store_i32(global_addr_t addr, int32_t value) {
+#ifndef USING_CMODEL
+  tpu_invalidate_cache(addr, sizeof(int32_t));
+#endif
+  *(volatile int32_t*)tpu_global_mem_addr(addr) = value;
+#ifndef USING_CMODEL
+  tpu_flush_cache(addr, sizeof(int32_t));
+#endif
+}
+)";
+  }
+  if (uses_bm1690e_topk_) {
+    DeclareBM1690ETopK();
+  }
   return CodeGenC::Finish();
 }
 
@@ -706,9 +730,13 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
           op_name == "tl.tpu.add_scalar" || op_name == "tl.tpu.mul_scalar" ||
           op_name == "tl.tpu.rsqrt" || op_name == "tl.tpu.reduce_sum" ||
           op_name == "tl.tpu.reduce_max" || op_name == "tl.tpu.exp" ||
-          op_name == "tl.tpu.dq2" || op_name == "tl.tpu.scatter" ||
+          op_name == "tl.tpu.dq2" || op_name == "tl.tpu.pack_dq2_params" ||
+          op_name == "tl.tpu.scatter" ||
           op_name == "tl.tpu.scatter_add" || op_name == "tl.tpu.topk" ||
-          op_name == "tl.tpu.embedding" || op_name == "tl.tpu.gather";
+          op_name == "tl.tpu.embedding" || op_name == "tl.tpu.gather" ||
+          op_name == "tl.tpu.read_i32" || op_name == "tl.tpu.read_i32_mutable" ||
+          op_name == "tl.tpu.write_i32" ||
+          op_name == "tl.tpu.sync";
       ICHECK(is_supported_portable_op)
           << "Unknown backend-neutral TPU operation " << op_name;
       ICHECK_EQ(rvt_direct_call_count_, 0)
@@ -731,6 +759,57 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
              "distinct.";
       ++tpukernel_extern_count_;
       uses_tpukernel_api_ = true;
+    }
+    if (op_name == "tl.tpu.sync") {
+      ICHECK_EQ(op->args.size(), 1U);
+      ICHECK_EQ(tpukernel_parallel_depth_, 0)
+          << "ppl_sync cannot be issued inside an active parallel group";
+      PrintIndent();
+      // Order scalar stores before the next command and scalar loads after
+      // engine retirement. Device fences alone do not retire queued DMA.
+      stream << "__atomic_thread_fence(__ATOMIC_SEQ_CST);\n";
+      PrintIndent();
+      stream << (target_programming_model_ == "rv" ? "rvt_sync_i(0xdeadbeef, 0);\n"
+                                                   : "tpu_poll();\n");
+      PrintIndent();
+      stream << "__atomic_thread_fence(__ATOMIC_SEQ_CST);\n";
+      return;
+    }
+    if (op_name == "tl.tpu.read_i32" || op_name == "tl.tpu.read_i32_mutable" ||
+        op_name == "tl.tpu.write_i32") {
+      const bool read = op_name != "tl.tpu.write_i32";
+      ICHECK_EQ(op->args.size(), read ? 4U : 5U);
+      const auto buffer = ParseWholeBufferRegion(op->args[1], op_name, read ? 1 : 2);
+      ICHECK(!buffer.is_local && buffer.rank == 2 && buffer.dtype == DataType::Int(32))
+          << op_name << " requires a rank-2 global INT32 buffer";
+      ICHECK(read ? op->dtype == DataType::Int(32) : op->dtype.is_handle());
+      for (size_t i = 2; i < 4; ++i) {
+        const auto dtype = op->args[i].dtype();
+        ICHECK(dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()))
+            << op_name << " row and column must be integer scalars";
+      }
+      const std::string row = PrintExpr(op->args[2]);
+      const std::string col = PrintExpr(op->args[3]);
+      if (!read) {
+        ICHECK_EQ(op->args[4].dtype(), DataType::Int(32));
+      }
+      const std::string index = "(uint64_t)(" + row + ") * " +
+          std::to_string(buffer.shape4[3]) + " + (" + col + ")";
+      if (op_name == "tl.tpu.read_i32") {
+        os << "((volatile int32_t*)tpu_global_mem_addr(" << buffer.descriptor
+           << ".addr))[" << index << "]";
+        return;
+      }
+      uses_mutable_metadata_ = true;
+      const std::string address = buffer.descriptor + ".addr + sizeof(int32_t) * (" + index + ")";
+      if (read) {
+        os << "__tilelang_load_i32(" << address << ")";
+      } else {
+        const std::string value = PrintExpr(op->args[4]);
+        PrintIndent();
+        stream << "__tilelang_store_i32(" << address << ", " << value << ");\n";
+      }
+      return;
     }
     if (op_name == "tl.tpukernel.parallel_start") {
       ICHECK_EQ(op->args.size(), 1U)

@@ -18,6 +18,14 @@ from ..catalog import CATALOG, DEFINITIONS, ROOT, WORKLOADS, definitions, worklo
 BACKENDS = ("tpukernel", "rv")
 COMPLETE_WARMUPS = 5
 COMPLETE_REPEATS = 15
+DEVICE_FAMILIES = ("gemm", "rmsnorm", "add_rmsnorm", "ffn", "conv2d", "w4a16", "mhc", "row_gather",
+                   "gqa_prefill", "paged_decode", "mla_decode", "gdn", "csa_decode", "msa_prefill", "moe")
+
+
+def measurement_scope(case, timing):
+    if timing == "device":
+        return "device"
+    return "complete" if timing == "call" else case["scope"]
 
 
 def selected_backends(case, requested):
@@ -53,7 +61,9 @@ def identity():
               repo / "src/tl_templates/tpu/main_template.cpp",
               Path(os.environ["TVM_LIBRARY_PATH"]) / "libtvm.so",
               Path(os.environ["TILELANG_LIBRARY_PATH"]) / "libtilelang_module.so"]
-    files += [repo / "benchmark/tpu_ops" / name for name in ("build.py", "native_runner.cpp", "command_safety.py")]
+    files += [repo / "benchmark/tpu_ops" / name for name in
+              ("build.py", "native_runner.cpp", "command_safety.py", "device_clock.py", "device_clock.h")]
+    files += [repo / "tilelang/engine/lower.py", repo / "tilelang/language/customize.py"]
     files += [repo / "tilelang/jit/adapter" / name for name in ("tpu.py", "libgen.py", "wrapper.py")]
     return {"tilelang_commit": subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"],
                                                       text=True).strip(),
@@ -81,6 +91,10 @@ def result_check(contract, expected, actual, *, exact=False):
     return {"passed": all(row["passed"] for row in checked.values()), "outputs": checked}
 
 
+class InitialOutputMismatch(ValueError):
+    """The first resident launch failed the registered numerical contract."""
+
+
 def run_worker(args):
     import torch
 
@@ -92,7 +106,7 @@ def run_worker(args):
     torch.set_num_threads(1)
     case = workloads()[args.case]
     args.backend = args.backend or case["model"]
-    scope = "complete" if args.timing == "call" else case["scope"]
+    scope = measurement_scope(case, args.timing)
     if args.runtime == "cmodel":
         from tilelang.jit.tpu_cmodel import require_private_cmodel
         require_private_cmodel()
@@ -106,7 +120,7 @@ def run_worker(args):
               "backend": args.backend, "registered_model": case["model"],
               "identity_sha256": fingerprint["sha256"], "phase": "fixture", "block": args.block,
               "module_lifecycle": "switch_active" if args.runtime == "cmodel" else
-                                  ("resident" if scope == "resident" else "per_dispatch")}
+                                  ("resident" if scope in ("resident", "device") else "per_dispatch")}
     try:
         inputs = fixtures(case["family"], case, definitions()["version"], args.seed)
         ref = reference(case["family"], case["shape"], inputs)
@@ -120,11 +134,26 @@ def run_worker(args):
                       "identity_sha256", "input_sha256", "reference_sha256")
             if prior["status"] != "passed" or any(result[field] != prior[field] for field in fields):
                 raise RuntimeError("PCIe requires the matching correctness receipt")
+        exact = case["family"] == "row_gather"
+
+        def validate_first(outputs):
+            # Kernel output buffers follow the registered output order. Undo
+            # physical flattening before applying the usual per-output checks.
+            result["phase"] = "numerical"
+            actual = {name: tensor.view(shape) for (name, (shape, _)), tensor in
+                      zip(contract.items(), outputs, strict=True)}
+            result["initial"] = result_check(contract, ref, actual, exact=exact)
+            if not result["initial"]["passed"]:
+                raise InitialOutputMismatch("first launch failed reference validation")
+            result["phase"] = "measurement"
+            return True
+
         native = None
-        if scope == "resident":
+        if scope in ("resident", "device"):
             n = args.resident_warmups if prior else 0
             r = args.resident_repeats if prior else 0
-            native = ResidentCall(case, args.runtime, destination, n, r, args.backend)
+            native = ResidentCall(case, args.runtime, destination, n, r, args.backend,
+                                  device_timing=scope == "device", validate=validate_first if prior else None)
         src = prior.get("sources") if prior and not native else None
 
         def call():
@@ -135,9 +164,8 @@ def run_worker(args):
         first = call()
         result["dispatches_per_call"] = engine.dispatches
         result["phase"] = "numerical"
-        exact = case["family"] == "row_gather"
-        initial = result_check(contract, ref, first, exact=exact)
-        result["initial"] = initial
+        checked = result_check(contract, ref, first, exact=exact)
+        result.setdefault("initial", checked)
         if native:
             result["artifact"] = native.build
             if prior and native.build["validated_sources"] != prior["artifact"]["validated_sources"]:
@@ -146,7 +174,7 @@ def run_worker(args):
             result["sources"] = engine.source_hashes()
             if prior and result["sources"] != src:
                 raise RuntimeError("PCIe stage set differs from CModel")
-        if not initial["passed"]:
+        if not checked["passed"]:
             result["status"] = "wrong_output"
             return 1
         if prior:
@@ -154,7 +182,9 @@ def run_worker(args):
             result["warmups"] = args.resident_warmups if native else args.complete_warmups
             if native:
                 samples = native.samples
-                final = initial  # ResidentCall verifies its separate first and last device reads.
+                final = checked
+                if scope == "device":
+                    result["device_timing"] = native.timing
             else:
                 for _ in range(args.complete_warmups):
                     call()
@@ -176,6 +206,9 @@ def run_worker(args):
             return 1
         result.update(status="passed", phase="finished")
         return 0
+    except InitialOutputMismatch as error:
+        result.update(status="wrong_output", error=str(error))
+        return 1
     except NotImplementedError as error:
         result.update(status="unsupported", error=str(error))
         return 1
@@ -290,7 +323,7 @@ def run_task(args, task):
             row["status"] = "worker_exit_failed"
     else:
         row["status"] = "worker_exit_failed"
-    row["scope"] = "complete" if timing == "call" else case["scope"]
+    row["scope"] = measurement_scope(case, timing)
     return row
 
 
@@ -317,7 +350,7 @@ def execute_panel(args, cases):
     timing = getattr(args, "timing", "registered")
     path = args.out / "provenance.json"
     ident = identity()
-    if timing == "call":
+    if timing != "registered":
         ident = {**ident, "timing": timing}
     fingerprint = {"identity": ident, "sha256": sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()}
     if not path.exists() and args.runtime == "cmodel":
@@ -365,7 +398,7 @@ def execute_panel(args, cases):
             sampling = {name: getattr(args, name) for name in (
                 "resident_warmups", "resident_repeats", "complete_warmups", "complete_repeats")}
             registered = {"sampling": sampling, "tasks": [list(task) for task in plan]}
-            if timing == "call":
+            if timing != "registered":
                 registered["timing"] = timing
             driver = Path("/sys/module/sgcard/version")
             if driver.is_file():
@@ -406,8 +439,8 @@ def main():
     parser.add_argument("--block", type=int, default=0)
     parser.add_argument("--backend", choices=(*BACKENDS, "both"),
                         help="select TPU-Kernel, RV or both for every configuration")
-    parser.add_argument("--timing", choices=("call", "registered"),
-                        help="measure a full operator call or follow the registered endpoints")
+    parser.add_argument("--timing", choices=("call", "registered", "device"),
+                        help="measure the host call, registered endpoint, or on-device operator interval")
     parser.add_argument("--seed", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--schedule", default="default", help=argparse.SUPPRESS)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -429,12 +462,13 @@ def main():
              and (not args.panel or case["board_panel"])]
     if not cases:
         parser.error("workload selection is empty")
+    if args.timing == "device" and any(case["family"] not in DEVICE_FAMILIES for case in cases):
+        parser.error("select a device-timed family with --family: " + ", ".join(DEVICE_FAMILIES))
     if args.runtime == "list":
         for case in cases:
             for backend in selected_backends(case, args.backend):
                 view = {**case, "model": backend}
-                if args.timing == "call":
-                    view["scope"] = "complete"
+                view["scope"] = measurement_scope(case, args.timing)
                 print(json.dumps(view, separators=(",", ":")))
         return 0
     if not args.out or args.jobs < 1 or args.block < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:

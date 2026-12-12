@@ -130,12 +130,15 @@ def _overwrite_fp16_gemm():
         T.ppl_gemm(lhs, rhs, out, accumulate=False)
 
 
-@T.prim_func
-def _tpukernel_topk(Input: T.Tensor((257,), "float32"), Output: T.Tensor((11,), "float32"),
-                    Indices: T.Tensor((11,), "int32")):
-    T.func_attr({"global_symbol": "tpukernel_topk", "tir.noalias": T.bool(True)})
-    with T.Kernel(1, 1, is_cpu=True) as (_bx, _by):
-        T.ppl_topk(Output, Indices, Input, 11, True, 257)
+def _tpukernel_topk(length=257, k=11):
+    @T.prim_func
+    def kernel(Input: T.Tensor((length,), "float32"), Output: T.Tensor((k,), "float32"),
+               Indices: T.Tensor((k,), "int32")):
+        T.func_attr({"global_symbol": "tpukernel_topk", "tir.noalias": T.bool(True)})
+        with T.Kernel(1, 1, is_cpu=True) as (_bx, _by):
+            T.ppl_topk(Output, Indices, Input, k, True, length)
+
+    return kernel
 
 
 def _tpu_target(chip, programming_model):
@@ -251,20 +254,31 @@ def test_bm1690_tpukernel_source_regression_and_rv_rejection():
         _lower_core_ops("bm1690", "rv")
 
 
-def test_topk_capability_is_chip_specific_and_fails_before_runtime():
+def test_topk_selects_chip_specific_tpukernel_implementation():
     bm1690_source = tilelang.lower(
-        _tpukernel_topk,
+        _tpukernel_topk(),
         target=_tpu_target("bm1690", "tpukernel"),
         runtime_mode="cmodel",
     ).kernel_source
     assert "tpu_hau_sort_natural_index(" in bm1690_source
 
-    with pytest.raises(ValueError, match="unavailable on BM1690E"):
-        tilelang.lower(
-            _tpukernel_topk,
-            target=_tpu_target("bm1690e", "tpukernel"),
-            runtime_mode="cmodel",
-        )
+    bm1690e_source = tilelang.lower(
+        _tpukernel_topk(),
+        target=_tpu_target("bm1690e", "tpukernel"),
+        runtime_mode="cmodel",
+    ).kernel_source
+    assert "tl_bm1690e_topk(" in bm1690e_source
+    assert "tpu_bdc_batch_bcast_w_gather(" in bm1690e_source
+    assert "tpu_bdc_greater_select(" in bm1690e_source
+    assert "tpu_hau_sort_natural_index(" not in bm1690e_source
+    assert '#include "rvt_api.h"' not in bm1690e_source
+
+
+def test_bm1690e_tpukernel_topk_checks_implicit_scratch_size():
+    target = _tpu_target("bm1690e", "tpukernel")
+    tilelang.lower(_tpukernel_topk(8192, 1), target=target, runtime_mode="cmodel")
+    with pytest.raises(tvm.error.TVMError, match="scratch bytes per lane"):
+        tilelang.lower(_tpukernel_topk(8193, 1), target=target, runtime_mode="cmodel")
 
 
 def test_portable_ops_and_raw_rv_abi_cannot_share_a_kernel():
