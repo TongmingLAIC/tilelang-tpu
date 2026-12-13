@@ -4,13 +4,65 @@ import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from benchmark.tpu_ops.build import command
 from tpu_benchmark import run
 from tpu_benchmark.catalog import workloads
 from tpu_benchmark.reporting.__main__ import board_blocks, measure, render
+from tpu_benchmark.run.device_timing import validate_device_samples
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_native_runner_waits_for_reference_check(tmp_path, approve):
+    # Exercise the actual parent process and its socket without a TPU runtime.
+    worker = """
+import os
+from pathlib import Path
+Path("first").write_bytes(b"result")
+os.write(0, b"?")
+if os.read(0, 1) == b"Y":
+    Path("warmup").touch()
+    print("measured")
+"""
+
+    def validate():
+        assert (tmp_path / "first").read_bytes() == b"result"
+        assert not (tmp_path / "warmup").exists()
+        return approve
+
+    args = [sys.executable, "-c", worker]
+    if approve:
+        assert "measured" in command(args, tmp_path, "run", timeout=5, validate=validate)
+    else:
+        with pytest.raises(ValueError, match="not approved"):
+            command(args, tmp_path, "run", timeout=5, validate=validate)
+    assert (tmp_path / "warmup").exists() is approve
+
+
+def test_native_runner_cannot_skip_validation(tmp_path):
+    with pytest.raises(RuntimeError, match="missing native validation request"):
+        command([sys.executable, "-c", "pass"], tmp_path, "run", timeout=5, validate=lambda: True)
+
+
+def test_device_samples_cover_the_whole_multicore_launch():
+    clock = {"source": "device RISC-V time CSR", "tick_hz": 50_000_000,
+             "samples": [[[50, 125], [55, 150]], [[205, 295], [200, 250]]]}
+    validate_device_samples(clock, [2.0, 1.9], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="unrecognized device clock source"):
+        validate_device_samples({**clock, "source": "host steady clock"}, [2.0, 1.9], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="50 MHz"):
+        validate_device_samples({**clock, "tick_hz": 1_000_000_000}, [2.0, 1.9], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="first-to-last"):
+        validate_device_samples(clock, [3.4, 2.8], cores=2, repeats=2)
+    with pytest.raises(ValueError, match="participating core"):
+        validate_device_samples(clock, [2.0, 1.9], cores=3, repeats=2)
+    with pytest.raises(ValueError, match="went backwards"):
+        validate_device_samples({**clock, "samples": list(reversed(clock["samples"]))},
+                                [1.9, 2.0], cores=2, repeats=2)
 
 
 def test_resume_does_not_accept_a_worker_receipt_without_controller_exit(tmp_path, monkeypatch):

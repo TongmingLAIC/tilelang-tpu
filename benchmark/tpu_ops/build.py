@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -15,7 +16,40 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def command(args, cwd, name, timeout=180):
+def _validated_run(args, cwd, log, timeout, validate):
+    """Keep the module and buffers resident while Python checks the first output."""
+    deadline = time.monotonic() + timeout
+    parent, child = socket.socketpair()
+    with parent, child, subprocess.Popen(args, cwd=cwd, stdin=child, stdout=log,
+                                         stderr=subprocess.STDOUT) as process:
+        child.close()
+        parent.settimeout(timeout)
+        try:
+            try:
+                ready = parent.recv(1)
+            except TimeoutError as exc:
+                raise subprocess.TimeoutExpired(args, timeout) from exc
+            if ready == b"?":
+                if validate() is not True:
+                    raise ValueError("first output was not approved")
+                parent.sendall(b"Y")
+            elif ready:
+                raise RuntimeError("unexpected native validation request")
+        finally:
+            # EOF cancels warmup on validation errors. Give the runner a chance
+            # to release device resources before enforcing the command timeout.
+            parent.close()
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        if not ready and process.returncode == 0:
+            raise RuntimeError("missing native validation request")
+        return process
+
+
+def command(args, cwd, name, timeout=180, *, validate=None):
     args = list(map(str, args))
     started = time.monotonic()
     with (Path(cwd) / "commands.jsonl").open("a") as log:
@@ -24,13 +58,11 @@ def command(args, cwd, name, timeout=180):
             "\n")
     try:
         with (Path(cwd) / (name + ".log")).open('w') as live_log:
-            result = subprocess.run(
-                args,
-                cwd=cwd,
-                text=True,
-                stdout=live_log,
-                stderr=subprocess.STDOUT,
-                timeout=timeout)
+            if validate is None:
+                result = subprocess.run(
+                    args, cwd=cwd, text=True, stdout=live_log, stderr=subprocess.STDOUT, timeout=timeout)
+            else:
+                result = _validated_run(args, cwd, live_log, timeout, validate)
     except subprocess.TimeoutExpired:
         with (Path(cwd) / "commands.jsonl").open("a") as log:
             log.write(
@@ -99,7 +131,8 @@ def build_tilelang(case, config, directory, sdk, model, runtime, variant, *, pro
     return "main_kernel", "main_kernel", cores
 
 
-def build_runner(case, config, directory, sdk, model, runtime, implementation, *, program=None):
+def build_runner(case, config, directory, sdk, model, runtime, implementation, *, program=None,
+                 device_timing=False, calibrate_clock=False):
     from tilelang.jit.adapter.ppl_layout import resolve_ppl_layout
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -117,6 +150,8 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation, *
                 raise RuntimeError(f"validated cmodel source changed: {file}")
         if digest(directory / "kernel.c") != manifest["device_source_sha256"]:
             raise RuntimeError("validated cmodel source hash changed")
+        if device_timing != manifest.get("device_timing", False) or calibrate_clock != manifest.get("calibrate_clock", False):
+            raise ValueError("candidate uses different clock instrumentation than the validated CModel source")
         name = "bench" if implementation == "ppl" else "main_kernel"
         entry = manifest["entry"]
         cores = manifest["cores"]
@@ -131,6 +166,11 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation, *
     if runtime == "cmodel":
         from .command_safety import bound_command_epochs
         source, command_epoch = bound_command_epochs(source, case, model)
+        if device_timing:
+            from .device_clock import instrument
+            if calibrate_clock:
+                cores = int(config["probe_cores"])
+            source = instrument(source, model, cores, calibrate_clock)
         (directory / "kernel.c").write_text(source)
     else:
         command_epoch = manifest.get("command_epoch")
@@ -178,14 +218,22 @@ def build_runner(case, config, directory, sdk, model, runtime, implementation, *
         raise RuntimeError("fixed-shape benchmark ABI must contain pointers only")
     fields = [p.strip().split()[-1] for p in params]
     fill_args = ",".join(f"(unsigned long long)ptrs[{i}]" for i in range(len(fields)))
+    timing_words = int(device_timing)
     binding = f'''#include "kernel.cpp"
 static std::vector<char> prepare_api(const std::vector<void *> &ptrs) {{
-  if(ptrs.size() != {len(fields)}) throw std::runtime_error("pointer count");
+  if(ptrs.size() != {len(fields) + timing_words}) throw std::runtime_error("pointer count");
   auto api=fill_{name}_struct({fill_args});
   int status={name}_check_mem_s(&api);
   if(status) throw std::runtime_error("memory planner: " + std::to_string(status));
-  std::vector<char> bytes(sizeof(api)*{cores});
-  for(int i=0;i<{cores};++i) std::memcpy(bytes.data()+i*sizeof(api),&api,sizeof(api));
+  const size_t stride = sizeof(api) + {timing_words} * sizeof(uint64_t);
+  std::vector<char> bytes(stride*{cores});
+  for(int i=0;i<{cores};++i) {{
+    std::memcpy(bytes.data()+i*stride,&api,sizeof(api));
+    if ({timing_words}) {{
+      uint64_t stamp = reinterpret_cast<uintptr_t>(ptrs.back());
+      std::memcpy(bytes.data()+i*stride+sizeof(api), &stamp, sizeof(stamp));
+    }}
+  }}
   return bytes;
 }}
 static const char *entry_name() {{ return "{entry}"; }}
@@ -194,6 +242,12 @@ static int core_count() {{ return {cores}; }}
 '''
     (directory / "binding.inc").write_text(binding)
     definitions = [f"-D{x}" for x in layout.compile_definitions]
+    if device_timing:
+        definitions += ["-DBENCH_DEVICE_CLOCK"]
+    if calibrate_clock:
+        if not device_timing:
+            raise ValueError("clock calibration requires device timing")
+        definitions += ["-DBENCH_COLLECT_BARRIER"]
     if model == "rv":
         definitions += ["-DTILELANG_TPU_RV"]
     else:
@@ -240,6 +294,8 @@ static int core_count() {{ return {cores}; }}
     canonical = re.sub(r"\s+", "", canonical)
     result = {
         "device_source_sha256": digest(directory / "kernel.c"),
+        "device_timing": device_timing,
+        "calibrate_clock": calibrate_clock,
         "canonical_device_sha256": hashlib.sha256(canonical.encode()).hexdigest(),
         "runner_source_sha256": digest(HERE / "native_runner.cpp"),
         "sdk": str(Path(sdk).resolve()),

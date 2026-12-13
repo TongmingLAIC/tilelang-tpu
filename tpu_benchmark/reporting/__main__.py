@@ -10,13 +10,16 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 from ..catalog import definitions, workloads
+from ..run import DEVICE_FAMILIES, measurement_scope
+from ..run.device_timing import validate_device_samples
 from . import FAMILY_NAMES
 
 
-SCOPE_NAMES = {"resident": "设备执行", "complete": "完整调用"}
+SCOPE_NAMES = {"resident": "常驻缓冲区调用", "complete": "完整调用", "device": "板上设备时延"}
 SCOPE_NOTES = {
-    "resident": "设备执行时间从发出运行指令计到调用完成，输入已在设备内存中。",
+    "resident": "常驻缓冲区调用由主机计时，输入已在设备内存中。",
     "complete": "计时从主机发起调用开始，到主机收到输出为止。",
+    "device": "板上时间覆盖参与核中最早的设备阶段开始，到最后一次设备运算和内部搬运完成。",
 }
 BACKEND_NAMES = {"tpukernel": "TPU-Kernel", "rv": "RV"}
 SCHEDULE_NAMES = {"default": "默认分块", "wide_k": "K 分块 256"}
@@ -158,6 +161,9 @@ def good(task, directory, identity, runtime, cases):
     if runtime == "pcie" and (not result["final"]["passed"] or not result["sample_us"] or any(
             not math.isfinite(t) or t <= 0 for t in result["sample_us"])):
         raise ValueError(f"invalid timed result for {task}")
+    if runtime == "pcie" and result["scope"] == "device":
+        validate_device_samples(result.get("device_timing"), result["sample_us"],
+                                artifact["cores"], len(result["sample_us"]))
     if runtime == "pcie" and any(
             (task.get(phase, {}).get("status"), task.get(phase, {}).get("mem_usage"),
              task.get(phase, {}).get("tpu_util")) != ("Active", "0MB", "0%")
@@ -176,7 +182,7 @@ def measure(directory, cases, blocks):
     if sha256(json.dumps(provenance["identity"], sort_keys=True).encode()).hexdigest() != identity:
         raise ValueError("run identity differs from its registered fingerprint")
     timing_profile = provenance["identity"].get("timing", "registered")
-    if timing_profile not in ("registered", "call"):
+    if timing_profile not in ("registered", "call", "device"):
         raise ValueError("unknown timing profile in the run identity")
     if len(set(blocks)) != len(blocks):
         raise ValueError("select distinct board blocks")
@@ -200,11 +206,18 @@ def measure(directory, cases, blocks):
         pending[block] = dict.fromkeys(registered[len(index):], status)
         board[block] = index
         sampling[block] = plan["sampling"]
+    if timing_profile == "device":
+        selected = {key[0] for key in cmodel}
+        for block in blocks:
+            selected.update(task[0] for task in read(directory / f"pcie-plan-{block}.json")["tasks"])
+        cases = {name: case for name, case in cases.items()
+                 if name in selected and case["family"] in DEVICE_FAMILIES}
     seeds = definitions()["seeds"]
     rows = []
     paired = []
     for case in cases.values():
-        scope = "complete" if timing_profile == "call" else case["scope"]
+        scope = measurement_scope(case, timing_profile)
+        sampling_scope = "resident" if scope == "device" else scope
         per_backend = {}
         fixture_hashes = {}
         for strategy in case.get("schedules", ["default"]):
@@ -247,7 +260,7 @@ def measure(directory, cases, blocks):
                         if receipt["scope"] != scope:
                             raise ValueError("the runtime boundary or backend differs from the attempt")
                         if (len(receipt["sample_us"]), receipt["warmups"]) != (
-                                sampling[block][f"{scope}_repeats"], sampling[block][f"{scope}_warmups"]):
+                                sampling[block][f"{sampling_scope}_repeats"], sampling[block][f"{sampling_scope}_warmups"]):
                             raise ValueError(f"sample counts differ from the registered plan in block {block}")
                         if receipt.get("artifact"):
                             if gate["artifact"]["validated_sources"] != receipt["artifact"]["validated_sources"]:
@@ -330,11 +343,12 @@ def measure(directory, cases, blocks):
     backends = {backend: sorted({row["case"] for row in measured if row["backend"] == backend})
                 for backend in sorted({row["backend"] for row in rows})}
     sample_counts = {}
-    for scope in ("resident", "complete"):
+    for scope in (("resident",) if timing_profile == "device" else ("resident", "complete")):
         counts = {(plan[f"{scope}_warmups"], plan[f"{scope}_repeats"]) for plan in sampling.values()}
         if len(counts) == 1:
             warmups, repeats = counts.pop()
-            sample_counts[scope] = {"warmups": warmups, "repeats": repeats}
+            sample_counts["device" if timing_profile == "device" and scope == "resident" else scope] = {
+                "warmups": warmups, "repeats": repeats}
     return {"identity_sha256": identity, "sdk": Path(provenance["identity"]["sdk"]).name,
             "pcie_blocks": blocks, "coverage": coverage,
             "sampling": sample_counts,
@@ -393,6 +407,7 @@ def render(result):
         environment.extend(f"TPU 主频 {clock} MHz" for clock in coverage["monitored_clocks_mhz"])
         lines.extend(["", "测试环境为 " + "、".join(environment) + "。"])
     scopes = {row["scope"] for row in rows}
+    unit, divisor = ("微秒", 1) if scopes == {"device"} else ("毫秒", 1000)
     for scope in sorted(scopes):
         lines.extend(["", SCOPE_NOTES[scope]])
     if any(not _paired_blocks(backends) for group in groups.values() for backends in group.values()):
@@ -405,7 +420,7 @@ def render(result):
                       f"[输入尺寸和数据类型](../catalog/README.md#{family})"])
         if any(schedule == "wide_k" for _, schedule in group):
             lines.extend(["", "部分矩阵尺寸测了两种分块。标有“K 分块 256”的配置，每块累加 256 项，其对应的默认配置每块累加 128 项。"])
-        lines.extend(["", f"| 配置名 |{scope_head} TPU-Kernel（毫秒） | RV（毫秒） |",
+        lines.extend(["", f"| 配置名 |{scope_head} TPU-Kernel（{unit}） | RV（{unit}） |",
                       f"| --- |{scope_rule} ---: | ---: |"])
         for (case, schedule), backends in group.items():
             label = f"`{case}`"
@@ -418,10 +433,10 @@ def render(result):
             for row, times in ((tk, tk_times), (rv, rv_times)):
                 if shared:
                     latency = median(times[block] for block in shared)
-                    cells.append(f"{latency / 1000:.3f}")
+                    cells.append(f"{latency / divisor:.3f}")
                 elif times:
                     note = "（不同批次）" if tk_times and rv_times else ""
-                    cells.append(f"{row['median_us'] / 1000:.3f}{note}")
+                    cells.append(f"{row['median_us'] / divisor:.3f}{note}")
                 else:
                     cells.append(_status(row))
             scope_cell = f" {SCOPE_NAMES[tk['scope']]} |" if mixed else ""

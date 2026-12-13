@@ -106,6 +106,128 @@ std::string FloatingLiteral(double value) {
 
 } // namespace
 
+// The BM1690E SDK exports HAU sort stubs. Emit a TPU-Kernel TIU sorting
+// network instead. W-gather reads the partner at (position ^ step) for every
+// element in a row, and the compare/select instructions run across the tile.
+void CodeGenTileLangTPU::DeclareBM1690ETopK() {
+  decl_stream << R"TOPK(
+static inline variable_t tl_topk_tensor(local_addr_t addr) {
+  return (variable_t){.type = TENSOR, .context.addr = addr};
+}
+
+static inline variable_t tl_topk_scalar(uint32_t x) {
+  return (variable_t){.type = SCALAR, .context.scalar.u32 = x};
+}
+
+static inline void tl_topk_gather(local_addr_t out, local_addr_t in,
+                                  local_addr_t perm, const dim4 *shape, int width) {
+  // Each row has its own indices along W in the same lane as its data.
+  tpu_bdc_batch_bcast_w_gather(out, in, perm, shape, width, DT_UINT32, DT_UINT16, false);
+}
+
+static void tl_bm1690e_topk(__tilelang_tpu_tensor_info dst,
+                            __tilelang_tpu_tensor_info idx,
+                            __tilelang_tpu_tensor_info src, bool local,
+                            int rows, int length, int k, int width, bool descending,
+                            data_type_t dtype, const local_addr_t work[8]) {
+  const local_addr_t values = work[0], keys = work[1], indices = work[2],
+                     partner = work[3], keep = work[4], temp = work[5],
+                     positions = work[6], perm = work[7];
+  const variable_t key = tl_topk_tensor(keys), other = tl_topk_tensor(partner),
+                   flag = tl_topk_tensor(keep), tmp = tl_topk_tensor(temp),
+                   position = tl_topk_tensor(positions);
+  const variable_t zero = tl_topk_scalar(0), one = tl_topk_scalar(1),
+                   sign = tl_topk_scalar(0x80000000u),
+                   max_signed = tl_topk_scalar(0x7fffffffu),
+                   infinity = tl_topk_scalar(0x7f800000u),
+                   max_key = tl_topk_scalar(0xffffffffu),
+                   limit = tl_topk_scalar(length);
+  tpu_poll();
+  for (int row = 0; row < rows; row += NPU_NUM) {
+    int count = MIN(rows - row, NPU_NUM);
+    dim4 shape = {1, count, 1, width}, input = {1, count, 1, length},
+         output = {1, count, 1, k};
+    int group = row / NPU_NUM;
+    tpu_bdc_arithmetic_sequence_bcast(positions, count, 0, 1, width);
+    tpu_bdc_cpy(indices, positions, &shape, NULL, NULL, DT_UINT32);
+    tpu_bdc_set_C(values, zero.context.scalar, &shape, NULL, DT_UINT32);
+    tpu_poll();
+    if (local) {
+      tpu_gdma_cpy_L2L(values, src.addr + group * src.stride.c * 4,
+                       &input, NULL, &src.stride, DT_UINT32);
+    } else {
+      tpu_gdma_cpy_S2L(values, src.addr, &input, NULL, NULL, DT_UINT32);
+    }
+    tpu_poll();
+    // Sort integer keys so FP32 data never passes through FP arithmetic.
+    // Canonical keys for +/-0 and NaNs preserve input order on ties.
+    if (dtype == DT_FP32) {
+      variable_t raw = tl_topk_tensor(values);
+      tpu_bdc_xor_C(partner, values, sign.context.scalar, &shape, NULL, NULL, DT_UINT32);
+      tpu_bdc_not(keys, values, &shape, NULL, NULL, DT_UINT32);
+      tpu_bdc_greater_select(keys, &raw, &max_signed, &key, &other, &shape, DT_UINT32, DT_UINT32);
+      tpu_bdc_and_C(temp, values, max_signed.context.scalar, &shape, NULL, NULL, DT_UINT32);
+      tpu_bdc_equal_select(keys, &tmp, &zero, &sign, &key, &shape, DT_UINT32, DT_UINT32);
+      tpu_bdc_greater_select(keys, &tmp, &infinity, &max_key, &key, &shape, DT_UINT32, DT_UINT32);
+    } else if (dtype == DT_INT32) {
+      tpu_bdc_xor_C(keys, values, sign.context.scalar, &shape, NULL, NULL, DT_UINT32);
+    } else {
+      tpu_bdc_cpy(keys, values, &shape, NULL, NULL, DT_UINT32);
+    }
+    // All padding indices are larger than all real indices, even when the
+    // worst key itself occurs in the input.
+    if (length != width) {
+      tpu_bdc_less_select(keys, &position, &limit, &key, descending ? &zero : &max_key,
+                          &shape, DT_UINT32, DT_UINT32);
+    }
+    for (int span = 2; span <= width; span *= 2) {
+      for (int step = span / 2; step; step /= 2) {
+        scalar_t distance = {.u32 = step}, run = {.u32 = span};
+        tpu_bdc_xor_C(temp, positions, distance, &shape, NULL, NULL, DT_UINT32);
+        tpu_bdc_cast(perm, temp, &shape, NULL, NULL, DT_UINT16, DT_UINT32, RM_HALF_TO_EVEN);
+        tl_topk_gather(partner, indices, perm, &shape, width);
+        tpu_bdc_less(keep, indices, partner, one.context.scalar, &shape, NULL, NULL, NULL,
+                     DT_UINT32, DT_UINT32);
+        tl_topk_gather(partner, keys, perm, &shape, width);
+        tpu_bdc_equal_select(keep, &key, &other, &flag, &zero, &shape, DT_UINT32, DT_UINT32);
+        if (descending) {
+          tpu_bdc_greater_select(keep, &key, &other, &one, &flag, &shape, DT_UINT32, DT_UINT32);
+        } else {
+          tpu_bdc_less_select(keep, &key, &other, &one, &flag, &shape, DT_UINT32, DT_UINT32);
+        }
+        // Flip the comparison on the opposite side of each bitonic run.
+        tpu_bdc_and_C(temp, positions, distance, &shape, NULL, NULL, DT_UINT32);
+        tpu_bdc_equal_C(temp, temp, zero.context.scalar, one.context.scalar, &shape,
+                        NULL, NULL, DT_UINT32, DT_UINT32);
+        tpu_bdc_xor(keep, keep, temp, &shape, NULL, NULL, NULL, DT_UINT32);
+        tpu_bdc_and_C(temp, positions, run, &shape, NULL, NULL, DT_UINT32);
+        tpu_bdc_equal_C(temp, temp, zero.context.scalar, one.context.scalar, &shape,
+                        NULL, NULL, DT_UINT32, DT_UINT32);
+        tpu_bdc_xor(keep, keep, temp, &shape, NULL, NULL, NULL, DT_UINT32);
+        tpu_bdc_equal_select(keys, &flag, &one, &key, &other, &shape, DT_UINT32, DT_UINT32);
+        tl_topk_gather(partner, indices, perm, &shape, width);
+        variable_t ids = tl_topk_tensor(indices);
+        tpu_bdc_equal_select(indices, &flag, &one, &ids, &other, &shape, DT_UINT32, DT_UINT32);
+      }
+    }
+    tpu_bdc_cast(perm, indices, &shape, NULL, NULL, DT_UINT16, DT_UINT32, RM_HALF_TO_EVEN);
+    tl_topk_gather(partner, values, perm, &shape, width);
+    tpu_poll();
+    if (local) {
+      tpu_gdma_cpy_L2L(dst.addr + group * dst.stride.c * 4, partner,
+                       &output, &dst.stride, NULL, DT_UINT32);
+      tpu_gdma_cpy_L2L(idx.addr + group * idx.stride.c * 4, indices,
+                       &output, &idx.stride, NULL, DT_UINT32);
+    } else {
+      tpu_gdma_cpy_L2S(dst.addr, partner, &output, NULL, NULL, DT_UINT32);
+      tpu_gdma_cpy_L2S(idx.addr, indices, &output, NULL, NULL, DT_UINT32);
+    }
+    tpu_poll();
+  }
+}
+)TOPK";
+}
+
 void CodeGenTileLangTPU::EmitTPUKernelCopy(
     const std::string &src, bool src_is_global, const std::string &src_dtype,
     const std::string &dst, bool dst_is_global, const std::string &dst_dtype) {
@@ -340,7 +462,7 @@ void CodeGenTileLangTPU::EmitTPUKernelScalar(const std::string &operation,
 void CodeGenTileLangTPU::EmitTPUKernelSoftwareDQ2(
     const std::string &dst, const std::string &packed, const std::string &quant,
     const std::string &scratch, DataType dtype, DataType packed_dtype,
-    int width, int group) {
+    int width, int group, int valid) {
   const int word_bytes = packed_dtype.bits() / 8;
   const int codes_per_word = packed_dtype.bits() / 4;
   const int group_words = group / codes_per_word;
@@ -348,6 +470,9 @@ void CodeGenTileLangTPU::EmitTPUKernelSoftwareDQ2(
   // needs a wider stride when the packed words are UINT8 or UINT16.
   const int codes_stride_factor = 4 / word_bytes;
   const std::string word_type = "DT_UINT" + std::to_string(packed_dtype.bits());
+  if (valid < width) {
+    EmitTPUKernelFill(dst, dtype, 0.0);
+  }
   // Four packed words and four FP32 values fit alongside the two group
   // parameters in each row of the FP32 (N, 16) scratch tile.
   PrintIndent();
@@ -370,8 +495,8 @@ void CodeGenTileLangTPU::EmitTPUKernelSoftwareDQ2(
          << "const local_addr_t dq_scale = dq_offset + 4;\n"
          << "const scalar_t dq_mask = {.u32=15};\n"
          << "const dim4 dq_parameters = {.n=1, .c=" << dst << ".shape.c, .h=1, .w=1};\n"
-         << "const dim4 dq_shape = {.n=1, .c=" << dst << ".shape.c, .h=1, .w=4};\n"
-         << "for (int dq_group = 0; dq_group < " << width / group << "; ++dq_group) {\n"
+         << "dim4 dq_shape = {.n=1, .c=" << dst << ".shape.c, .h=1, .w=4};\n"
+         << "for (int dq_group = 0; dq_group < " << (valid + group - 1) / group << "; ++dq_group) {\n"
          << "  tpu_bdc_cast(dq_offset, " << quant << ".addr + dq_group * 4, "
          << "&dq_parameters, &dq_scratch_stride, &dq_quant_stride, DT_FP32, DT_FP16, RM_HALF_TO_EVEN);\n"
          << "  tpu_bdc_cast(dq_scale, " << quant << ".addr + dq_group * 4 + 2, "
@@ -380,8 +505,14 @@ void CodeGenTileLangTPU::EmitTPUKernelSoftwareDQ2(
          << "  for (int dq_word = dq_begin; dq_word < dq_begin + " << group_words
          << "; dq_word += 4) {\n"
          << "    for (int dq_nibble = 0; dq_nibble < " << codes_per_word << "; ++dq_nibble) {\n"
-         << "      const int dq_col = dq_word * " << codes_per_word << " + dq_nibble;\n"
-         << "      tpu_bdc_logical_shift_C(dq_codes, " << packed
+         << "      const int dq_col = dq_word * " << codes_per_word << " + dq_nibble;\n";
+  if (valid < width) {
+    stream << "      if (dq_col >= " << valid << ") break;\n"
+           << "      const int remaining = 1 + (" << valid << " - 1 - dq_col) / "
+           << codes_per_word << ";\n"
+           << "      dq_shape.w = remaining < 4 ? remaining : 4;\n";
+  }
+  stream << "      tpu_bdc_logical_shift_C(dq_codes, " << packed
          << ".addr + dq_word * " << word_bytes
          << ", -4 * dq_nibble, &dq_shape, &dq_codes_stride, &dq_packed_stride, "
          << word_type << ", " << word_type << ", RM_TOWARDS_ZERO);\n"
@@ -495,9 +626,47 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
                  << ".addr, " << tensors[1] << ".addr, " << tensors[2]
                  << ".addr, " << tensors[3] << ".addr, &" << tensors[0]
                  << ".shape, " << dtype_name << ");\n";
+  } else if (op_name == "tl.tpu.pack_dq2_params") {
+    ICHECK_EQ(op->args.size(), 4U);
+    auto dst = ParseWholeBufferRegion(op->args[1], op_name + " params", 2);
+    auto zero = ParseWholeBufferRegion(op->args[2], op_name + " zero", 1);
+    auto scale = ParseWholeBufferRegion(op->args[3], op_name + " scale", 1);
+    ICHECK(dst.is_local && zero.is_local && scale.is_local);
+    ICHECK(dst.rank == 2 && zero.rank == 2 && scale.rank == 2);
+    ICHECK(dst.dtype == DataType::UInt(32) && zero.dtype == DataType::UInt(8) &&
+           scale.dtype == DataType::Float(16));
+    ICHECK(dst.shape4 == zero.shape4 && dst.shape4 == scale.shape4);
+    ICHECK(dst.data_var != zero.data_var && dst.data_var != scale.data_var &&
+           zero.data_var != scale.data_var);
+    // A DQ2 word holds an FP16 zero point followed by an FP16 scale.
+    // Express the UINT32 destination strides in units of FP16.
+    PrintIndent();
+    stream << "{\n__tilelang_tpu_tensor_info dq_half = " << dst.descriptor << ";\n"
+           << "dq_half.stride.n *= 2; dq_half.stride.c *= 2;\n"
+           << "dq_half.stride.h *= 2; dq_half.stride.w *= 2;\n"
+           << "dq_half.default_stride = false;\n";
+    if (target_programming_model_ == "rv") {
+      EmitRVDescriptor(zero.descriptor, 8, false, "DT_UINT8", false);
+      EmitRVDescriptor("dq_half", 9, false, "DT_FP16", false);
+      stream << "rvt_cfg_round_mode(0);\nrvt_cvt_i2f(9, 8);\n";
+    } else {
+      stream << "tpu_bdc_cast(dq_half.addr, " << zero.descriptor
+             << ".addr, &dq_half.shape, &dq_half.stride, &" << zero.descriptor
+             << ".stride, DT_FP16, DT_UINT8, RM_HALF_TO_EVEN);\n";
+    }
+    stream << "dq_half.addr += 2;\n";
+    if (target_programming_model_ == "rv") {
+      EmitRVDescriptor(scale.descriptor, 8, false, "DT_FP16", false);
+      EmitRVDescriptor("dq_half", 9, false, "DT_FP16", false);
+      stream << "rvt_cp(9, 8);\n";
+    } else {
+      EmitTPUKernelCopy(scale.descriptor, false, "DT_FP16",
+                        "dq_half", false, "DT_FP16");
+    }
+    stream << "}\n";
   } else if (op_name == "tl.tpu.dq2") {
-    ICHECK_EQ(op->args.size(), 6U)
-        << op_name << " expects dst, packed weights, offset_scale, gsize, and scratch";
+    ICHECK(op->args.size() == 6U || op->args.size() == 7U)
+        << op_name << " expects dst, packed weights, offset_scale, gsize, scratch and optional valid columns";
     auto dst_operand = ParseWholeBufferRegion(op->args[1], op_name + " dst", 2);
     auto packed_operand =
         ParseWholeBufferRegion(op->args[2], op_name + " src", 1);
@@ -531,9 +700,17 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     const int64_t gsize = gsize_node->value;
     ICHECK_GT(gsize, 0) << op_name << " requires a positive gsize";
     const int64_t k_extent = dst_operand.shape4[3];
-    ICHECK_EQ(packed_operand.shape4[3] * (packed_operand.dtype.bits() / 4), k_extent)
-        << op_name
-        << " packed width times codes per word must equal dst width";
+    int64_t valid = k_extent;
+    if (op->args.size() == 7U) {
+      const auto *count = op->args[6].as<IntImmNode>();
+      ICHECK(count) << op_name << " valid columns must be constant";
+      valid = count->value;
+    }
+    ICHECK_GT(valid, 0);
+    ICHECK_LE(valid, k_extent);
+    const int codes_per_word = packed_operand.dtype.bits() / 4;
+    ICHECK_EQ(packed_operand.shape4[3], (valid + codes_per_word - 1) / codes_per_word)
+        << op_name << " packed width must cover exactly the valid columns";
     ICHECK_EQ(k_extent % gsize, 0)
         << op_name << " requires gsize to divide the dst W extent";
     ICHECK_EQ(scale_operand.shape4[3], k_extent / gsize)
@@ -555,17 +732,17 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     if (target_programming_model_ == "rv") {
       EmitRVDQ2(dst_operand.descriptor, packed_operand.descriptor,
                 scale_operand.descriptor, scratch.descriptor,
-                dst_operand.dtype, packed_operand.dtype, k_extent, gsize);
+                dst_operand.dtype, packed_operand.dtype, k_extent, gsize, valid);
       return true;
     }
     ICHECK(gsize == 32 || gsize == 64 || gsize == 128 || gsize == 256)
         << op_name << " requires gsize to be 32, 64, 128, or 256, got " << gsize;
-    if (target_chip_ == "bm1690e") {
+    if (target_chip_ == "bm1690e" || valid < k_extent) {
       // The BM1690E SDK provides a diagnostic stub for the DQ2 instruction.
       EmitTPUKernelSoftwareDQ2(dst_operand.descriptor, packed_operand.descriptor,
                               scale_operand.descriptor, scratch.descriptor,
                               dst_operand.dtype, packed_operand.dtype, k_extent,
-                              gsize);
+                              gsize, valid);
       return true;
     }
     ICHECK_EQ(packed_operand.dtype, DataType::UInt(8))
@@ -1286,6 +1463,7 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
         << op_name << " expects output, param, index, and param_h";
     std::array<SemanticTensorOperand, 3> operands{};
     constexpr std::array<int, 3> kAccessMasks = {2, 1, 1};
+    const bool allow_vectors = op_name == "tl.tpu.gather";
     std::array<std::string, 3> tensors{};
     for (size_t i = 0; i < operands.size(); ++i) {
       operands[i] = ParseWholeBufferRegion(
@@ -1303,16 +1481,21 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
                         "is not supported yet (see EmitRVScatter for the "
                         "working local-descriptor pattern)";
       tensors[i] = operands[i].descriptor;
-      ICHECK_EQ(operands[i].rank, 2U)
-          << op_name << " requires rank-2 output, param, and index buffers";
+      ICHECK(operands[i].rank == 2 || (allow_vectors && operands[i].rank == 1))
+          << op_name << " requires a row table or supported vector";
     }
     ICHECK(operands[0].data_var != operands[1].data_var &&
            operands[0].data_var != operands[2].data_var &&
            operands[1].data_var != operands[2].data_var)
         << op_name << " requires distinct output, param, and index storage";
-    const auto &dst_shape = operands[0].shape4;
-    const auto &param_shape = operands[1].shape4;
-    const auto &index_shape = operands[2].shape4;
+    ICHECK_EQ(operands[0].rank, operands[1].rank);
+    auto row_shape = [](const SemanticTensorOperand &operand) {
+      const auto &shape = operand.shape4;
+      return operand.rank == 1 ? std::vector<int>{1, shape[3], 1, 1} : shape;
+    };
+    const auto dst_shape = row_shape(operands[0]);
+    const auto param_shape = row_shape(operands[1]);
+    const auto index_shape = row_shape(operands[2]);
     const auto *param_h_imm = op->args[4].as<IntImmNode>();
     ICHECK(param_h_imm && param_h_imm->value > 0)
         << op_name << " param_h must be a positive compile-time integer";
@@ -1320,11 +1503,13 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     auto dtype_ = operands[0].dtype;
     ICHECK_EQ(operands[1].dtype, dtype_)
         << op_name << " output and param dtypes must match";
-    ICHECK_EQ(operands[2].dtype, DataType::UInt(32))
-        << op_name << " index dtype must be uint32";
+    ICHECK(operands[2].dtype == DataType::UInt(32) ||
+           (allow_vectors && operands[2].dtype == DataType::Int(32)))
+        << op_name << " requires 32-bit indices";
     const bool is_gather = op_name != "tl.tpu.embedding";
     const bool uint32_gather = is_gather &&
-                               dtype_ == DataType::UInt(32);
+                               (dtype_ == DataType::UInt(32) ||
+                                (allow_vectors && dtype_ == DataType::Int(32)));
     ICHECK(uint32_gather || dtype_ == DataType::Float(16) || dtype_ == DataType::Float(32) ||
            dtype_ == DataType::BFloat(16) || dtype_.is_e4m3_float8() ||
            dtype_.is_e5m2_float8())
@@ -1379,8 +1564,8 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     this->PrintIndent();
     this->stream << "{\n";
     this->PrintIndent();
-    this->stream << "dim4 __gather_shape = {1, 1, " << dst << ".shape.c, "
-                 << dst << ".shape.w};\n";
+    this->stream << "dim4 __gather_shape = {1, 1, " << dst_shape[1] << ", "
+                 << dst_shape[3] << "};\n";
     this->PrintIndent();
     this->stream << "tpu_gdma_h_gather_S2S(" << dst << ".addr, " << param
                  << ".addr, " << index << ".addr, "
@@ -1390,10 +1575,6 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     this->PrintIndent();
     this->stream << "}\n";
   } else if (op_name == "tl.tpukernel.topk" || op_name == "tl.tpu.topk") {
-    ICHECK(target_programming_model_ == "rv" || target_chip_ != "bm1690e")
-        << op_name
-        << " is unavailable on BM1690E: the PPL 1.7 "
-           "tpub_7_1_e runtime rejects tpu_hau_sort_natural_index";
     const bool has_workspace = op_name == "tl.tpu.topk";
     ICHECK_EQ(op->args.size(), has_workspace ? 15U : 7U)
         << op_name
@@ -1457,32 +1638,74 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     const std::string &dst_data = tensors[0];
     const std::string &dst_idx = tensors[1];
     const std::string &src = tensors[2];
-    auto emit_rv_topk = [&]() {
-      ICHECK(has_workspace) << "RV Top-K requires explicit local workspace";
-      ICHECK_LE(length_val, 32768) << "RV Top-K length must not exceed 32768";
+    auto emit_bm1690e_topk = [&]() {
+      const bool rv = target_programming_model_ == "rv";
+      ICHECK(!rv || has_workspace) << "RV Top-K requires explicit local workspace";
+      if (length_val > 32768) {
+        throw tvm::runtime::Error(rv ? "RV Top-K length must not exceed 32768"
+                                     : "BM1690E TPU-Kernel Top-K length must not exceed 32768");
+      }
       int width = 32;
       while (width < length_val) {
         width *= 2;
       }
       const int rows = local_rows ? src_shape[1] : 1;
-      std::unordered_set<const VarNode *> storage;
-      for (const auto &operand : operands) {
-        storage.insert(operand.data_var);
-      }
       std::vector<std::string> workspace;
-      for (size_t i = 0; i < 8; ++i) {
-        auto work = ParseWholeBufferRegion(op->args[4 + i],
-                                          "RV Top-K workspace", 3);
-        ICHECK(work.is_local && work.rank == 2 &&
-               work.shape4 == std::vector<int>({1, rows, 1, width}))
-            << "RV Top-K workspace has an invalid shape or scope";
-        ICHECK_EQ(work.dtype, DataType::UInt(i == 7 ? 16 : 32));
-        ICHECK(storage.insert(work.data_var).second)
-            << "RV Top-K workspaces and operands must use distinct storage";
-        workspace.push_back(work.descriptor);
+      if (has_workspace) {
+        std::unordered_set<const VarNode *> storage;
+        for (const auto &operand : operands) {
+          storage.insert(operand.data_var);
+        }
+        for (size_t i = 0; i < 8; ++i) {
+          auto work = ParseWholeBufferRegion(op->args[4 + i], "Top-K workspace", 3);
+          ICHECK(work.is_local && work.rank == 2 &&
+                 work.shape4 == std::vector<int>({1, rows, 1, width}))
+              << "Top-K workspace has an invalid shape or scope";
+          ICHECK_EQ(work.dtype, DataType::UInt(i == 7 ? 16 : 32));
+          ICHECK(storage.insert(work.data_var).second)
+              << "Top-K workspaces and operands must use distinct storage";
+          workspace.push_back(work.descriptor);
+        }
       }
-      EmitRVTopK(dst_data, dst_idx, src, dtype_, local_rows, rows,
-                 length_val, K_val, descended_val, workspace);
+      if (rv) {
+        EmitRVTopK(dst_data, dst_idx, src, dtype_, local_rows, rows,
+                   length_val, K_val, descended_val, workspace);
+        return;
+      }
+
+      // AddressAssign records the highest occupied byte across all local
+      // allocations. Successive groups of rows reuse scratch above that peak.
+      int64_t base = 0;
+      if (!has_workspace) {
+        auto peak = f_attrs.GetAttr<Integer>("tilelang.tpu.lmem.statistics.peak_bytes");
+        ICHECK(peak.defined()) << "BM1690E TPU-Kernel Top-K requires assigned LMEM addresses";
+        base = tl::tpuv7::AlignUp(peak.value()->value, tl::tpuv7::kTensorAlignBytes);
+        const int64_t scratch_bytes = 30LL * width;
+        if (base + scratch_bytes > tl::tpuv7::kBankNum * tl::tpuv7::kBankSize) {
+          std::ostringstream message;
+          message << "BM1690E TPU-Kernel Top-K requires " << scratch_bytes
+                  << " scratch bytes per lane above the assigned LMEM peak " << base;
+          throw tvm::runtime::Error(message.str());
+        }
+      }
+      uses_bm1690e_topk_ = true;
+      PrintIndent();
+      stream << "tl_bm1690e_topk(" << dst_data << ", " << dst_idx << ", " << src
+             << ", " << (local_rows ? "true" : "false") << ", " << rows << ", "
+             << length_val << ", " << K_val << ", " << width << ", "
+             << (descended_val ? "true" : "false") << ", " << dtype
+             << ", (const local_addr_t[8]){";
+      for (int i = 0; i < 8; ++i) {
+        if (i) {
+          stream << ", ";
+        }
+        if (has_workspace) {
+          stream << workspace[i] << ".addr";
+        } else {
+          stream << base + i * width * 4;
+        }
+      }
+      stream << "});\n";
     };
     if (local_rows) {
       ICHECK_EQ(dtype_, DataType::Float(32))
@@ -1495,8 +1718,8 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
           << op_name << " local value and index outputs must have matching shapes";
       ICHECK(dst_data_shape[3] == K_val || dst_data_shape[3] == length_val)
           << op_name << " local output width must equal K or length";
-      if (target_programming_model_ == "rv") {
-        emit_rv_topk();
+      if (target_programming_model_ == "rv" || target_chip_ == "bm1690e") {
+        emit_bm1690e_topk();
         return true;
       }
 
@@ -1586,8 +1809,8 @@ bool CodeGenTileLangTPU::TryEmitTPUSemantic(const CallNode *op,
     // unused, unspecified length-K tail.
     require_vector_shape(dst_data_shape, K_val, "dst_data");
     require_vector_shape(dst_idx_shape, K_val, "dst_idx");
-    if (target_programming_model_ == "rv") {
-      emit_rv_topk();
+    if (target_programming_model_ == "rv" || target_chip_ == "bm1690e") {
+      emit_bm1690e_topk();
       return true;
     }
 

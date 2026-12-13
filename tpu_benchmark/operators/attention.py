@@ -8,6 +8,25 @@ from .common import round_tile
 from .gemm import gemm
 
 
+@T.macro
+def fp16_value_product(probabilities, values, product, rows, length, depth):
+    # Keep the original FP16 values in the main product. Compute the weight
+    # rounding error in FP32, then use BF16's wider exponent range for the
+    # correction. Tiny probabilities can still contribute a finite FP16 sum.
+    # Both products accumulate into the same FP32 tile.
+    weights = T.alloc_shared((rows, length), "float16")
+    residual = T.alloc_shared((rows, length), "float32")
+    correction = T.alloc_shared((rows, length), "bfloat16")
+    wide_values = T.alloc_shared((length, depth), "bfloat16")
+    T.ppl_copy(probabilities, weights)
+    T.ppl_gemm(weights, values, product, accumulate=False)
+    T.ppl_copy(weights, residual)
+    T.ppl_subtract(residual, probabilities, residual)
+    T.ppl_copy(residual, correction)
+    T.ppl_copy(values, wide_values)
+    T.ppl_gemm(correction, wide_values, product, accumulate=True)
+
+
 def softmax(rows, width, chunk):
     @T.prim_func
     def kernel(X: T.Tensor((rows, width), "float32"), Y: T.Tensor((rows, width), "float32")):

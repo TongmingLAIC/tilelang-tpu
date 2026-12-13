@@ -1,57 +1,65 @@
-"""RMSNorm and fused Add + RMSNorm.
-
-Both reduce and scale in FP32. ``add_rmsnorm`` returns the normalized result and
-the updated residual, which is the FP32 sum cast to the input dtype. Row groups
-bound the number of tiles issued in one launch.
-"""
+"""RMSNorm and Add + RMSNorm on the original, unpadded rows."""
 import torch
 import tilelang.language as T
 
 from . import common
-from .common import pad, round_tile
 
 
-def rmsnorm(rows, width, chunk, dtype, norm_width, epsilon, add_residual=False):
+def rmsnorm(rows, width, chunk, dtype, epsilon, add_residual):
+    full = (width - 1) // chunk
+    tail = width - full * chunk
+
+    @T.macro
+    def load_values(X, R, row, column, raw, value, residual):
+        T.ppl_copy(X[row, column], raw)
+        T.ppl_copy(raw, value)
+        if add_residual:
+            T.ppl_copy(R[row, column], raw)
+            T.ppl_copy(raw, residual)
+            T.ppl_add(value, value, residual)
+
+    @T.macro
+    def accumulate(X, R, ResidualOut, row, column, size, total):
+        raw = T.alloc_shared((1, size), dtype)
+        value = T.alloc_shared((1, size), "float32")
+        square = T.alloc_shared((1, size), "float32")
+        partial = T.alloc_shared((1, 1), "float32")
+        load_values(X, R, row, column, raw, value, square)
+        if add_residual:
+            T.ppl_copy(value, raw)
+            T.ppl_copy(raw, ResidualOut[row, column])
+        T.ppl_mul(square, value, value)
+        T.ppl_reduce_sum(square, partial, dim=1)
+        T.ppl_add(total, total, partial)
+
+    @T.macro
+    def normalize(X, R, W, Y, row, column, size, inv):
+        raw = T.alloc_shared((1, size), dtype)
+        value = T.alloc_shared((1, size), "float32")
+        weight = T.alloc_shared((1, size), "float32")
+        load_values(X, R, row, column, raw, value, weight)
+        T.ppl_copy(W[0, column], raw)
+        T.ppl_copy(raw, weight)
+        T.ppl_mul(value, value, inv)
+        T.ppl_mul(value, value, weight)
+        T.ppl_copy(value, raw)
+        T.ppl_copy(raw, Y[row, column])
+
     @T.macro
     def compute(X, R, W, Y, ResidualOut):
         with T.Kernel(rows, is_cpu=True) as (row,):
-            raw = T.alloc_shared((1, chunk), dtype)
-            x = T.alloc_shared((1, chunk), "float32")
-            w = T.alloc_shared((1, chunk), "float32")
-            square = T.alloc_shared((1, chunk), "float32")
-            partial = T.alloc_shared((1, 1), "float32")
             total = T.alloc_shared((1, 1), "float32")
             inv = T.alloc_shared((1, 1), "float32")
-            y = T.alloc_shared((1, chunk), dtype)
             T.ppl_fill(total, 0.0)
-            for column in T.serial(width // chunk):
-                T.ppl_copy(X[row, column * chunk], raw)
-                T.ppl_copy(raw, x)
-                if add_residual:
-                    T.ppl_copy(R[row, column * chunk], raw)
-                    T.ppl_copy(raw, w)
-                    T.ppl_add(x, x, w)
-                    T.ppl_copy(x, raw)
-                    T.ppl_copy(raw, ResidualOut[row, column * chunk])
-                T.ppl_mul(square, x, x)
-                T.ppl_reduce_sum(square, partial, dim=1)
-                T.ppl_add(total, total, partial)
-            T.ppl_mul_C(total, total, 1.0 / norm_width)
+            for part in T.serial(full):
+                accumulate(X, R, ResidualOut, row, part * chunk, chunk, total)
+            accumulate(X, R, ResidualOut, row, full * chunk, tail, total)
+            T.ppl_mul_C(total, total, 1.0 / width)
             T.ppl_add_C(total, total, epsilon)
             T.ppl_rsqrt(inv, total)
-            for column in T.serial(width // chunk):
-                T.ppl_copy(X[row, column * chunk], raw)
-                T.ppl_copy(raw, x)
-                if add_residual:
-                    T.ppl_copy(R[row, column * chunk], raw)
-                    T.ppl_copy(raw, w)
-                    T.ppl_add(x, x, w)
-                T.ppl_copy(W[0, column * chunk], raw)
-                T.ppl_copy(raw, w)
-                T.ppl_mul(x, x, inv)
-                T.ppl_mul(x, x, w)
-                T.ppl_copy(x, y)
-                T.ppl_copy(y, Y[row, column * chunk])
+            for part in T.serial(full):
+                normalize(X, R, W, Y, row, part * chunk, chunk, inv)
+            normalize(X, R, W, Y, row, full * chunk, tail, inv)
 
     if add_residual:
         @T.prim_func
@@ -70,23 +78,16 @@ def rmsnorm(rows, width, chunk, dtype, norm_width, epsilon, add_residual=False):
 def run(engine, s, x):
     values, residual = x["x"], x.get("residual")
     rows, width = values.shape
-    chunk = min(256, round_tile(width, 16))
-    padded = round_tile(width, chunk)
-    row_step = max(1, 2048 // (padded // chunk))
-    outputs = {"y": torch.empty((rows, padded), dtype=values.dtype)}
+    inputs = [values]
+    outputs = {"y": torch.empty_like(values)}
     if residual is not None:
-        outputs["residual_out"] = torch.empty_like(outputs["y"])
-    weight = pad(x["w"].reshape(1, -1), 1, padded)
-    epsilon = s.get("epsilon", 1e-6)
-    for start in range(0, rows, row_step):
-        stop = min(rows, start + row_step)
-        count = stop - start
-        inputs = [pad(values[start:stop], count, padded)]
-        if residual is not None:
-            inputs.append(pad(residual[start:stop], count, padded))
-        args = (count, padded, chunk, common.TYPE_NAMES[values.dtype], width, epsilon, residual is not None)
-        engine.launch("rmsnorm", args, (*inputs, weight), tuple(out[start:stop] for out in outputs.values()))
-    return {name: out[:, :width].contiguous() for name, out in outputs.items()}
+        inputs.append(residual)
+        outputs["residual_out"] = torch.empty_like(values)
+    inputs.append(x["w"].view(1, width))
+    args = (rows, width, min(width, 1024), common.TYPE_NAMES[values.dtype],
+            s.get("epsilon", 1e-6), residual is not None)
+    engine.launch("rmsnorm", args, tuple(inputs), tuple(outputs.values()))
+    return outputs
 
 
 common.PROGRAMS["rmsnorm"] = rmsnorm

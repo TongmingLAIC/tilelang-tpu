@@ -23,6 +23,8 @@ def gather_program(rows, count, width, dtype):
 
 def gather(engine, table, indices):
     rows, width = table.shape
+    # Validate original host inputs once before the native runner uploads and
+    # launches. The device consumes these same row IDs for every timed read.
     if bool(((indices < 0) | (indices >= rows)).any()):
         raise ValueError("gather index lies outside the row table")
     out = torch.empty((indices.numel(), width), dtype=table.dtype)

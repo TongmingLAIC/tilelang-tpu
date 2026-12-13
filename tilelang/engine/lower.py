@@ -85,6 +85,11 @@ _PORTABLE_TPU_EXTERNS = frozenset({
     "tl.tpu.reduce_max",
     "tl.tpu.exp",
     "tl.tpu.dq2",
+    "tl.tpu.pack_dq2_params",
+    "tl.tpu.sync",
+    "tl.tpu.write_i32",
+    "tl.tpu.read_i32",
+    "tl.tpu.read_i32_mutable",
     "tl.tpu.gather",
     "tl.tpu.scatter_add",
     "tl.tpu.topk",
@@ -209,6 +214,10 @@ _TPU_SEMANTIC_REGION_ARGS = {
     "tl.tpu.mul_scalar": (1, 2),
     "tl.tpu.exp": (1, 2, 3, 4),
     "tl.tpukernel.gather": (1, 2, 3),
+    "tl.tpu.sync": (),
+    "tl.tpu.write_i32": (1,),
+    "tl.tpu.read_i32": (1,),
+    "tl.tpu.read_i32_mutable": (1,),
     "tl.tpu.gather": (1, 2, 3),
     "tl.tpukernel.scatter_add": (1, 2, 3, 4, 5),
     "tl.tpu.scatter_add": (1, 2, 3, 4, 5),
@@ -220,6 +229,7 @@ _TPU_SEMANTIC_REGION_ARGS = {
     # dq2: dst, packed weights, and the packed offset|scale table are tensor
     # regions; argument 4 is the scalar group size, 5 is explicit scratch.
     "tl.tpu.dq2": (1, 2, 3, 5),
+    "tl.tpu.pack_dq2_params": (1, 2, 3),
     # scatter: global destination, local source tile, local index table
     "tl.tpu.scatter": (1, 2, 3),
 }
@@ -382,13 +392,6 @@ def _validate_tpu_residual_ir(mod: tvm.IRModule, target: Target, tpu_config) -> 
         if any(name in _TPUKERNEL_PARALLEL_MARKERS
                for name in externs_by_model.get("tpukernel", ())):
             _validate_tpukernel_parallel_structure(function.body, target, function_name)
-
-        if (tpu_config.chip == "bm1690e" and
-                "tl.tpukernel.topk" in externs_by_model.get("tpukernel", ())):
-            raise _tpu_contract_error(
-                target, function_name, "target-capability",
-                "tl.tpukernel.topk is unavailable on BM1690E: the PPL 1.7 "
-                "tpub_7_1_e runtime rejects tpu_hau_sort_natural_index")
 
         for parameter in function.params:
             vector_dtype = _vector_dtype_in_type(parameter.type_annotation)

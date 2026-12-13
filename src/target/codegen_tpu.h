@@ -146,12 +146,12 @@ private:
   // Software group dequantization; never emits the unsupported DQ2 opcode.
   void EmitRVDQ2(const std::string &dst, const std::string &packed,
                  const std::string &quant, const std::string &scratch,
-                 DataType dtype, DataType packed_dtype, int width, int group);
+                 DataType dtype, DataType packed_dtype, int width, int group, int valid);
   void EmitTPUKernelSoftwareDQ2(const std::string &dst,
                                const std::string &packed,
                                const std::string &quant,
                                const std::string &scratch, DataType dtype,
-                               DataType packed_dtype, int width, int group);
+                               DataType packed_dtype, int width, int group, int valid);
   // KV-cache write for paged attention: scatter local rows into a global cache
   // using an index table.  `rows` is the number of source rows the DMA walks;
   // the instruction scatters nothing when it is zero.
@@ -163,6 +163,7 @@ private:
   void EmitRVGather(const std::string &dst, const std::string &param,
                     const std::string &index, DataType dtype,
                     int parameter_rows, int count, int width);
+  void DeclareBM1690ETopK();
   void EmitRVTopK(const std::string &dst, const std::string &indices,
                   const std::string &src, DataType dtype, bool is_local,
                   int rows, int length, int k, bool descending,
@@ -218,6 +219,8 @@ private:
   // Module-level include/ABI requirements plus per-function ownership fences.
   bool uses_rvt_api_{false};
   bool uses_tpukernel_api_{false};
+  bool uses_bm1690e_topk_{false};
+  bool uses_mutable_metadata_{false};
   bool uses_opaque_raw_rvt_{false};
   int rvt_direct_call_count_{0};
   int tpukernel_extern_count_{0};

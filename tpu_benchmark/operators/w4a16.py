@@ -1,84 +1,78 @@
-"""W4A16: four-bit weights, FP16 activations.
-
-The host packs two FP16 quantization parameters per group and supplies UINT32
-words of 4-bit codes. Both backends unpack the weights on the device. RV adds
-each group product through GEMM accumulation. TPU-Kernel has no accumulating
-right-transpose GEMM instruction, so it computes each group product in FP32 and
-adds it to the output tile in a separate device operation.
-
-TPU-Kernel applies a tighter command budget and can split wide projections along
-N. The full-call benchmark times the launches and host-side preparation and
-assembly for both backends.
-"""
+"""FP16 activation projection using packed UINT4 weights and per-group parameters."""
 import torch
 import tilelang.language as T
 
 from . import common
-from .common import pad, round_tile
 
 
-def w4a16(m, n, k, bm, bn, group, separate_accumulation=False):
+def w4a16(m, n, k, group, separate_accumulation):
+    # A wide N tile amortizes unpacking and bounds command counts on BM1690E.
+    block_m, block_n = min(m, 64), min(n, 512)
+    full_m, full_n = (m - 1) // block_m, (n - 1) // block_n
+    groups = (k + group - 1) // group
+    packed_width = (k + 1) // 2
+
+    @T.macro
+    def product(act, weights, acc, rows, cols):
+        if separate_accumulation:
+            partial = T.alloc_shared((rows, cols), "float32")
+            T.ppl_gemm(act, weights, partial, transpose_B=True, accumulate=False)
+            T.ppl_add(acc, acc, partial)
+        else:
+            T.ppl_gemm(act, weights, acc, transpose_B=True, accumulate=True)
+
+    @T.macro
+    def accumulate_group(A, B, Zero, Scale, acc, row, col, rows, cols, gid, valid):
+        act = T.alloc_shared((rows, group), "float16")
+        packed = T.alloc_shared((cols, (valid + 1) // 2), "uint8")
+        zero = T.alloc_shared((cols, 1), "uint8")
+        scale = T.alloc_shared((cols, 1), "float16")
+        weights = T.alloc_shared((cols, group), "float16")
+        if valid < group:
+            T.ppl_fill(act, 0.0)
+        T.ppl_copy(A[row, gid * group], act[:, :valid])
+        T.ppl_copy(B[col, gid * (group // 2)], packed)
+        T.ppl_copy(Zero[col, gid], zero)
+        T.ppl_copy(Scale[col, gid], scale)
+        T.ppl_dq2(weights, packed, zero, group, scale=scale, valid_columns=valid)
+        product(act, weights, acc, rows, cols)
+
+    @T.macro
+    def output_tile(A, B, Zero, Scale, Y, row, col, rows, cols):
+        acc = T.alloc_shared((rows, cols), "float32")
+        out = T.alloc_shared((rows, cols), "float16")
+        T.ppl_fill(acc, 0.0)
+        for gid in T.serial(groups - 1):
+            accumulate_group(A, B, Zero, Scale, acc, row, col, rows, cols, gid, group)
+        accumulate_group(A, B, Zero, Scale, acc, row, col, rows, cols,
+                         groups - 1, k - (groups - 1) * group)
+        T.ppl_copy(acc, out)
+        T.ppl_copy(out, Y[row, col])
+
+    @T.macro
+    def output_rows(A, B, Zero, Scale, Y, row, rows):
+        for ni in T.serial(full_n):
+            output_tile(A, B, Zero, Scale, Y, row, ni * block_n, rows, block_n)
+        output_tile(A, B, Zero, Scale, Y, row, full_n * block_n, rows, n - full_n * block_n)
+
     @T.prim_func
-    def kernel(A: T.Tensor((m, k), "float16"), B: T.Tensor((n, k // 8), "uint32"),
-               Params: T.Tensor((n, k // group), "uint32"), Y: T.Tensor((m, n), "float16")):
-        with T.Kernel(n // bn, m // bm, is_cpu=True) as (ni, mi):
-            act = T.alloc_shared((bm, group), "float16")
-            packed = T.alloc_shared((bn, group // 8), "uint32")
-            quant = T.alloc_shared((bn, 1), "uint32")
-            weight = T.alloc_shared((bn, group), "float16")
-            acc = T.alloc_shared((bm, bn), "float32")
-            out = T.alloc_shared((bm, bn), "float16")
-            T.ppl_fill(acc, 0.0)
-            for tile in T.serial(k // group):
-                T.ppl_copy(A[mi * bm, tile * group], act)
-                T.ppl_copy(B[ni * bn, tile * (group // 8)], packed)
-                T.ppl_copy(Params[ni * bn, tile], quant)
-                T.ppl_dq2(weight, packed, quant, group)
-                if separate_accumulation:
-                    partial = T.alloc_shared((bm, bn), "float32")
-                    T.ppl_gemm(act, weight, partial, transpose_B=True, accumulate=False)
-                    T.ppl_add(acc, acc, partial)
-                else:
-                    T.ppl_gemm(act, weight, acc, transpose_B=True, accumulate=True)
-            T.ppl_copy(acc, out)
-            T.ppl_copy(out, Y[mi * bm, ni * bn])
+    def kernel(A: T.Tensor((m, k), "float16"), B: T.Tensor((n, packed_width), "uint8"),
+               Zero: T.Tensor((n, groups), "uint8"), Scale: T.Tensor((n, groups), "float16"),
+               Y: T.Tensor((m, n), "float16")):
+        with T.Kernel(1, is_cpu=True):
+            for mi in T.serial(full_m):
+                output_rows(A, B, Zero, Scale, Y, mi * block_m, block_m)
+            output_rows(A, B, Zero, Scale, Y, full_m * block_m, m - full_m * block_m)
 
     return kernel
 
 
-def quantized_projection(engine, a, packed, zero, scale, group):
-    m, k = a.shape
-    n = packed.shape[0]
-    bm, bn = 32, 32
-    mp, np, kp = (round_tile(size, tile) for size, tile in ((m, bm), (n, bn), (k, group)))
-    codes = pad(packed, np, kp // 2).view(torch.uint32)
-    offsets = pad(zero.half(), np, kp // group)
-    scales = pad(scale, np, kp // group)
-    # Adjacent binary16 halves are offset then scale on the little-endian ABI.
-    metadata = torch.stack((offsets, scales), dim=-1).view(torch.uint32).squeeze(-1)
-    activation = pad(a, mp, kp)
-    out = torch.empty((mp, np), dtype=a.dtype)
-    tpukernel = engine.backend == "tpukernel"
-    group_budget = 2048
-    if tpukernel:
-        # The BDC unpacking sequence uses six commands per four weights.
-        # Bound the number of commands between dispatches on BM1690E.
-        group_budget = min(group_budget, (1 << 17) // (6 * group // 4 + 8))
-    nstep = max(1, group_budget // ((kp // group) * (mp // bm))) * bn
-    for start in range(0, np, nstep):
-        stop = min(np, start + nstep)
-        block = torch.empty((mp, stop - start), dtype=a.dtype)
-        args = (mp, stop - start, kp, bm, bn, group)
-        if tpukernel:
-            args += (True,)
-        engine.launch("w4a16", args,
-                      (activation, codes[start:stop], metadata[start:stop]), (block,))
-        out[:, start:stop] = block
-    return out[:m, :n].contiguous()
-
-
 def run(engine, s, x):
-    return {"y": quantized_projection(engine, x["a"], x["packed"], x["zero"], x["scale"], s["G"])}
+    m, n, k, group = (s[key] for key in ("M", "N", "K", "G"))
+    out = torch.empty((m, n), dtype=x["a"].dtype)
+    engine.launch("w4a16", (m, n, k, group, engine.backend == "tpukernel"),
+                  (x["a"], x["packed"], x["zero"], x["scale"]), (out,))
+    return {"y": out}
 
 
 common.PROGRAMS["w4a16"] = w4a16

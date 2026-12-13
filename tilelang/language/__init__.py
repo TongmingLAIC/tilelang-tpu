@@ -77,6 +77,9 @@ from .customize import (
     ppl_scatter,  # noqa: F401
     ppl_scatter_add,  # noqa: F401
     ppl_add_C,  # noqa: F401
+    ppl_sync,  # noqa: F401
+    ppl_write_i32,  # noqa: F401
+    ppl_read_i32,  # noqa: F401
     ppl_gather,  # noqa: F401
     ppl_embedding,  # noqa: F401
     ppl_topk,  # noqa: F401
