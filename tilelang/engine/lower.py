@@ -383,13 +383,6 @@ def _validate_tpu_residual_ir(mod: tvm.IRModule, target: Target, tpu_config) -> 
                for name in externs_by_model.get("tpukernel", ())):
             _validate_tpukernel_parallel_structure(function.body, target, function_name)
 
-        if (tpu_config.chip == "bm1690e" and
-                "tl.tpukernel.topk" in externs_by_model.get("tpukernel", ())):
-            raise _tpu_contract_error(
-                target, function_name, "target-capability",
-                "tl.tpukernel.topk is unavailable on BM1690E: the PPL 1.7 "
-                "tpub_7_1_e runtime rejects tpu_hau_sort_natural_index")
-
         for parameter in function.params:
             vector_dtype = _vector_dtype_in_type(parameter.type_annotation)
             if (_has_vector_lanes(getattr(parameter, "dtype", None)) or vector_dtype is not None):

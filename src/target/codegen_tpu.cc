@@ -116,6 +116,9 @@ std::string CodeGenTileLangTPU::Finish() {
               << "    global_addr_t addr;\n"
               << "    bool default_stride;\n"
               << "} __tilelang_tpu_tensor_info;\n\n";
+  if (uses_bm1690e_topk_) {
+    DeclareBM1690ETopK();
+  }
   return CodeGenC::Finish();
 }
 
