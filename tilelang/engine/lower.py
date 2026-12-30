@@ -85,6 +85,11 @@ _PORTABLE_TPU_EXTERNS = frozenset({
     "tl.tpu.reduce_max",
     "tl.tpu.exp",
     "tl.tpu.dq2",
+    "tl.tpu.pack_dq2_params",
+    "tl.tpu.sync",
+    "tl.tpu.write_i32",
+    "tl.tpu.read_i32",
+    "tl.tpu.read_i32_mutable",
     "tl.tpu.gather",
     "tl.tpu.scatter_add",
     "tl.tpu.topk",
@@ -209,6 +214,10 @@ _TPU_SEMANTIC_REGION_ARGS = {
     "tl.tpu.mul_scalar": (1, 2),
     "tl.tpu.exp": (1, 2, 3, 4),
     "tl.tpukernel.gather": (1, 2, 3),
+    "tl.tpu.sync": (),
+    "tl.tpu.write_i32": (1,),
+    "tl.tpu.read_i32": (1,),
+    "tl.tpu.read_i32_mutable": (1,),
     "tl.tpu.gather": (1, 2, 3),
     "tl.tpukernel.scatter_add": (1, 2, 3, 4, 5),
     "tl.tpu.scatter_add": (1, 2, 3, 4, 5),
@@ -220,6 +229,7 @@ _TPU_SEMANTIC_REGION_ARGS = {
     # dq2: dst, packed weights, and the packed offset|scale table are tensor
     # regions; argument 4 is the scalar group size, 5 is explicit scratch.
     "tl.tpu.dq2": (1, 2, 3, 5),
+    "tl.tpu.pack_dq2_params": (1, 2, 3),
     # scatter: global destination, local source tile, local index table
     "tl.tpu.scatter": (1, 2, 3),
 }

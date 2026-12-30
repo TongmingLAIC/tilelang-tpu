@@ -639,7 +639,10 @@ void CodeGenTileLangTPU::EmitRVExp(const std::string &dst,
 void CodeGenTileLangTPU::EmitRVDQ2(
     const std::string &dst, const std::string &packed, const std::string &quant,
     const std::string &scratch, DataType dtype, DataType packed_dtype,
-    int width, int group) {
+    int width, int group, int valid) {
+  if (valid < width) {
+    EmitRVFill(dst, dtype, 0.0);
+  }
   const int word_bytes = packed_dtype.bits() / 8;
   const int codes_per_word = packed_dtype.bits() / 4;
   const std::string word_type = "DT_UINT" + std::to_string(packed_dtype.bits());
@@ -666,7 +669,7 @@ void CodeGenTileLangTPU::EmitRVDQ2(
   column(10, scratch, "DT_FP32", "4", 1, true);
   column(11, scratch, "DT_FP32", "8", 1, true);
   column(12, scratch, "DT_FP32", "12", 1, true);
-  stream << "for (int dq_group = 0; dq_group < " << width / group
+  stream << "for (int dq_group = 0; dq_group < " << (valid + group - 1) / group
          << "; ++dq_group) {\n";
   column(8, quant, "DT_FP16", "dq_group * 4", 2, true);
   stream << "rvt_cvt_f2f(11, 8);\n";
@@ -674,6 +677,9 @@ void CodeGenTileLangTPU::EmitRVDQ2(
   stream << "rvt_cvt_f2f(12, 8);\n"
          << "for (int dq_i = 0; dq_i < " << group << "; ++dq_i) {\n"
          << "int dq_col = dq_group * " << group << " + dq_i;\n";
+  if (valid < width) {
+    stream << "if (dq_col >= " << valid << ") break;\n";
+  }
   column(8, packed, word_type,
          "(dq_col / " + std::to_string(codes_per_word) + ") * " +
              std::to_string(word_bytes), 1, false);
@@ -755,7 +761,7 @@ void CodeGenTileLangTPU::EmitRVScatter(const std::string &dst,
 void CodeGenTileLangTPU::EmitRVGather(
     const std::string &dst, const std::string &param, const std::string &index,
     DataType dtype, int parameter_rows, int count, int width) {
-  const bool is_integer = dtype == DataType::UInt(32);
+  const bool is_integer = dtype == DataType::UInt(32) || dtype == DataType::Int(32);
   const auto type = is_integer ? "DT_UINT32" : RVDTypeName(dtype);
   const auto format = is_integer ? "SIGN" : "FP8TYPE";
   // Source rows are DMA H rows; index/output rows are independent C channels.

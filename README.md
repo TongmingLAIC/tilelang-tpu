@@ -218,6 +218,8 @@ kernel result.
 
 ## Repository Layout
 
+- [`tpu_benchmark/`](./tpu_benchmark/): registered TPU operator workloads,
+  CModel validation, and BM1690E PCIe measurements
 - [`tilelang/`](./tilelang/): TileLang frontend and TPU-facing Python APIs
 - [`tilelang/engine/`](./tilelang/engine/): target configuration and TPU pass
   pipeline

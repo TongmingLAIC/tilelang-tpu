@@ -18,6 +18,11 @@ _PORTABLE_EXTERNS = {
     "tl.tpu.reduce_max",
     "tl.tpu.exp",
     "tl.tpu.dq2",
+    "tl.tpu.pack_dq2_params",
+    "tl.tpu.sync",
+    "tl.tpu.write_i32",
+    "tl.tpu.read_i32",
+    "tl.tpu.read_i32_mutable",
     "tl.tpu.gather",
     "tl.tpu.scatter_add",
     "tl.tpu.topk",
@@ -46,6 +51,7 @@ _TPUKERNEL_COMMAND_EXTERNS = {
 }
 _PORTABLE_IMPLEMENTED_IN_TPUKERNEL = {
     "tl.tpu.dq2",
+    "tl.tpu.pack_dq2_params",
     "tl.tpu.gather",
     "tl.tpu.scatter_add",
     "tl.tpu.topk",

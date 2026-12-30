@@ -1,10 +1,9 @@
 # Copyright (c) Tile-AI Corporation.
 # Licensed under the MIT License.
-"""RV DQ2 fallback: pytest is compile-only; --case launches CModel only.
+"""DQ2 lowering tests: pytest is compile-only; numerical modes use CModel.
 
-Each numerical case must run in a fresh process under
-python -m tilelang.jit.tpu_cmodel --output-dir /absolute/new/result -- python ... . No PCIe entry point is
-provided: UINT8 transfers and this new RV sequence are not board-validated.
+Run each numerical case in a fresh process with
+``python -m tilelang.jit.tpu_cmodel --output-dir /absolute/new/result -- python ...``.
 """
 import argparse
 import json
@@ -15,6 +14,7 @@ import tilelang
 import tilelang.language as T
 
 TARGET = "tpu -mcpu=bm1690e -tpu-programming-model=rv"
+TPUKERNEL_TARGET = "tpu -mcpu=bm1690e -tpu-programming-model=tpukernel"
 PACKINGS = ("uint8", "uint16", "uint32")
 DTYPES = ("float16", "bfloat16")
 # Byte exhaustion, lane boundary, non-word-aligned groups, supported vendor
@@ -45,6 +45,31 @@ def make_kernel(packing="uint32", dtype="float16", rows=65, width=256, group=128
     return dequant
 
 
+def make_partial_kernel():
+    # 35 valid codes occupy 18 bytes. The last high nibble is outside K.
+    @T.prim_func
+    def dequant(P: T.Tensor((65, 18), "uint8"), Z: T.Tensor((65, 2), "uint8"),
+                S: T.Tensor((65, 2), "float16"), O: T.Tensor((65, 64), "float16")):
+        with T.Kernel(1, is_cpu=True):
+            packed = T.alloc_shared((65, 18), "uint8")
+            zero = T.alloc_shared((65, 2), "uint8")
+            scale = T.alloc_shared((65, 2), "float16")
+            result = T.alloc_shared((65, 64), "float16")
+            T.ppl_copy(P, packed)
+            T.ppl_copy(Z, zero)
+            T.ppl_copy(S, scale)
+            T.ppl_dq2(result, packed, zero, 32, scale=scale, valid_columns=35)
+            T.ppl_copy(result, O)
+
+    return dequant
+
+
+@pytest.mark.parametrize("target", (TARGET, TPUKERNEL_TARGET))
+def test_partial_dq2_lowering(target):
+    source = tilelang.lower(make_partial_kernel(), target=target, runtime_mode="cmodel").kernel_source
+    assert "if (dq_col >= 35)" in source
+
+
 @pytest.mark.parametrize("packing", PACKINGS)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_rv_dq2_source(packing, dtype):
@@ -59,12 +84,22 @@ def test_rv_dq2_source(packing, dtype):
     assert "dq_col * 2" in source
 
 
+@pytest.mark.parametrize("packing", PACKINGS)
+def test_bm1690e_tpukernel_dq2_uses_software_unpacking(packing):
+    source = tilelang.lower(
+        make_kernel(packing), target=TPUKERNEL_TARGET, runtime_mode="cmodel").kernel_source
+    assert "tpu_bdc_f16_group_dequant(" not in source
+    for instruction in ("tpu_bdc_logical_shift_C(", "tpu_bdc_and_C(", "tpu_bdc_cast(",
+                        "tpu_bdc_fp_sub(", "tpu_bdc_fp_mul("):
+        assert instruction in source
+
+
 @pytest.mark.parametrize("packing", ("uint16", "uint32"))
-def test_tpukernel_rejects_wide_packing(packing):
+def test_bm1690_tpukernel_rejects_wide_packing(packing):
     with pytest.raises(Exception, match="TPU-Kernel requires UINT8 packing"):
         tilelang.lower(
             make_kernel(packing),
-            target="tpu -mcpu=bm1690e -tpu-programming-model=tpukernel",
+            target="tpu -mcpu=bm1690 -tpu-programming-model=tpukernel",
             runtime_mode="cmodel")
 
 
@@ -117,7 +152,7 @@ def test_gptq_default_packing_matches_builder_and_byte_oracle():
         rtol=0)
 
 
-def numeric_case(case):
+def numeric_case(case, target=TARGET):
     packing, dtype, rows, width, group = CASES[case]
     words = width // (getattr(torch, packing).itemsize * 2)
     # Exhaust all byte patterns, including 0x1f,0x8f,0xff (right-shift rounding
@@ -146,7 +181,7 @@ def numeric_case(case):
     kernel = tilelang.compile(
         make_kernel(packing, dtype, rows, width, group),
         out_idx=[2],
-        target=TARGET,
+        target=target,
         runtime_mode="cmodel")
     actual = kernel(p, quant)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
@@ -193,11 +228,43 @@ def gptq_case(case):
     }
 
 
+def partial_case(target):
+    packed = torch.arange(65 * 18, dtype=torch.int32).reshape(65, 18).to(torch.uint8)
+    zero = torch.zeros((65, 2), dtype=torch.uint8)
+    zero[:, 0] = (torch.arange(65) * 11).to(torch.uint8)
+    scale = torch.empty((65, 2), dtype=torch.float16)
+    scale[:, 0] = (torch.arange(65) % 7 - 3).half() * 0.25
+    scale[:, 1] = 65504
+    # Last group has only three codes, each 0 or 1. A spurious fourth
+    # code of 15 would overflow FP16 and pollute padded GEMM products.
+    packed[:, -2] = 0x01
+    packed[:, -1] = 0x01
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(65, 36)[:, :35]
+    expected = torch.zeros((65, 64), dtype=torch.float16)
+    expected[:, :35] = ((codes.float() - zero.repeat_interleave(32, 1)[:, :35].float()) *
+                        scale.repeat_interleave(32, 1)[:, :35].float()).half()
+    kernel = tilelang.compile(make_partial_kernel(), out_idx=[3], target=target, runtime_mode="cmodel")
+    for unused_nibble in (0x00, 0xf0):
+        packed[:, -1] = 0x01 | unused_nibble
+        torch.testing.assert_close(kernel(packed, zero, scale), expected, atol=0, rtol=0)
+    return {"status": "passed", "valid_columns": 35, "unused_high_nibbles": [0, 15]}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--case", type=int, choices=range(len(CASES)))
     mode.add_argument("--gptq-case", type=int, choices=range(12))
+    mode.add_argument("--partial", action="store_true", help="check odd UINT4 tails and separate scales")
+    parser.add_argument("--backend", choices=("rv", "tpukernel"), default="rv")
     args = parser.parse_args()
-    result = numeric_case(args.case) if args.case is not None else gptq_case(args.gptq_case)
+    if args.gptq_case is not None and args.backend != "rv":
+        parser.error("--gptq-case uses the RV demo")
+    target = TPUKERNEL_TARGET if args.backend == "tpukernel" else TARGET
+    if args.partial:
+        result = partial_case(target)
+    elif args.case is not None:
+        result = numeric_case(args.case, target)
+    else:
+        result = gptq_case(args.gptq_case)
     print(json.dumps(result), flush=True)
