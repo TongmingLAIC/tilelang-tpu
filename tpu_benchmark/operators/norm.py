@@ -62,16 +62,19 @@ def rmsnorm(rows, width, chunk, dtype, epsilon, add_residual):
             normalize(X, R, W, Y, row, full * chunk, tail, inv)
 
     if add_residual:
+
         @T.prim_func
         def kernel(X: T.Tensor((rows, width), dtype), R: T.Tensor((rows, width), dtype),
-                   W: T.Tensor((1, width), dtype), Y: T.Tensor((rows, width), dtype),
-                   ResidualOut: T.Tensor((rows, width), dtype)):
+                   W: T.Tensor((1, width), dtype), Y: T.Tensor(
+                       (rows, width), dtype), ResidualOut: T.Tensor((rows, width), dtype)):
             compute(X, R, W, Y, ResidualOut)
     else:
+
         @T.prim_func
-        def kernel(X: T.Tensor((rows, width), dtype), W: T.Tensor((1, width), dtype),
-                   Y: T.Tensor((rows, width), dtype)):
+        def kernel(X: T.Tensor((rows, width), dtype), W: T.Tensor((1, width), dtype), Y: T.Tensor(
+            (rows, width), dtype)):
             compute(X, X, W, Y, Y)
+
     return kernel
 
 
@@ -84,8 +87,9 @@ def run(engine, s, x):
         inputs.append(residual)
         outputs["residual_out"] = torch.empty_like(values)
     inputs.append(x["w"].view(1, width))
-    args = (rows, width, min(width, 1024), common.TYPE_NAMES[values.dtype],
-            s.get("epsilon", 1e-6), residual is not None)
+    args = (rows, width, min(width, 1024), common.TYPE_NAMES[values.dtype], s.get("epsilon",
+                                                                                  1e-6), residual
+            is not None)
     engine.launch("rmsnorm", args, tuple(inputs), tuple(outputs.values()))
     return outputs
 

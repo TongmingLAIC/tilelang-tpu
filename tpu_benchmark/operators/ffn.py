@@ -48,13 +48,16 @@ def ffn_token_rows(width, intermediate, bn, bk, dtype):
         T.ppl_gemm(part, w, acc, accumulate=False)
         for j in T.serial(full_i - 1):
             T.ppl_copy(hidden[0, (j + 1) * bk], part)
-            T.ppl_copy(weight_element(Down, batch_id * intermediate + (j + 1) * bk, col, intermediate), w)
+            T.ppl_copy(
+                weight_element(Down, batch_id * intermediate + (j + 1) * bk, col, intermediate), w)
             T.ppl_gemm(part, w, acc, accumulate=True)
         if tail_i > 0:
             part_tail = T.alloc_shared((rows, max(1, tail_i)), dtype)
             w_tail = T.alloc_shared((max(1, tail_i), cols), dtype)
             T.ppl_copy(hidden[0, full_i * bk], part_tail)
-            T.ppl_copy(weight_element(Down, batch_id * intermediate + full_i * bk, col, intermediate), w_tail)
+            T.ppl_copy(
+                weight_element(Down, batch_id * intermediate + full_i * bk, col, intermediate),
+                w_tail)
             T.ppl_gemm(part_tail, w_tail, acc, accumulate=True)
         T.ppl_copy(acc, out)
         T.ppl_copy(out, Y[xrow, col])
@@ -78,11 +81,10 @@ def fused_ffn(batch, tokens, width, intermediate, bm, bn, bk, dtype):
     token_rows = ffn_token_rows(width, intermediate, bn, bk, dtype)
 
     @T.prim_func
-    def kernel(X: T.Tensor((batch * tokens, width), dtype),
-               Gate: T.Tensor((batch * width, intermediate), dtype),
-               Up: T.Tensor((batch * width, intermediate), dtype),
-               Down: T.Tensor((batch * intermediate, width), dtype),
-               Y: T.Tensor((batch * tokens, width), dtype)):
+    def kernel(X: T.Tensor((batch * tokens, width), dtype), Gate: T.Tensor(
+        (batch * width, intermediate), dtype), Up: T.Tensor((batch * width, intermediate), dtype),
+               Down: T.Tensor((batch * intermediate, width), dtype), Y: T.Tensor(
+                   (batch * tokens, width), dtype)):
         with T.Kernel(batch, is_cpu=True) as (i,):
             for t in T.serial(tokens // bm):
                 token_rows(X, Gate, Up, Down, Y, i, i * tokens + t * bm, bm)
@@ -101,18 +103,20 @@ def device_ffn(engine, x, gate, up, down):
     y = torch.empty((batch * tokens, width), dtype=x.dtype)
     args = (batch, tokens, width, intermediate, min(tokens, 64), min(width, 128),
             min(intermediate, 128), common.TYPE_NAMES[x.dtype])
-    engine.launch("fused_ffn", args, (x.reshape(batch * tokens, width),
-                  gate.reshape(batch * width, intermediate), up.reshape(batch * width, intermediate),
-                  down.reshape(batch * intermediate, width)), (y,))
+    engine.launch(
+        "fused_ffn", args,
+        (x.reshape(batch * tokens, width), gate.reshape(batch * width, intermediate),
+         up.reshape(batch * width, intermediate), down.reshape(batch * intermediate, width)), (y,))
     return y.view(x.shape)
 
 
 # Composite benchmarks also use this standalone activation program with
 # FP32 projections and batched expert weights.
 def swiglu(rows, width, chunk, dtype):
+
     @T.prim_func
-    def kernel(G: T.Tensor((rows, width), dtype), U: T.Tensor((rows, width), dtype),
-               Y: T.Tensor((rows, width), dtype)):
+    def kernel(G: T.Tensor((rows, width), dtype), U: T.Tensor((rows, width), dtype), Y: T.Tensor(
+        (rows, width), dtype)):
         with T.Kernel(rows, width // chunk, is_cpu=True) as (row, col):
             raw = T.alloc_shared((1, chunk), dtype)
             g = T.alloc_shared((1, chunk), "float32")

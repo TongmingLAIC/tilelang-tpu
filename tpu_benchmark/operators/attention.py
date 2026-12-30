@@ -28,6 +28,7 @@ def fp16_value_product(probabilities, values, product, rows, length, depth):
 
 
 def softmax(rows, width, chunk):
+
     @T.prim_func
     def kernel(X: T.Tensor((rows, width), "float32"), Y: T.Tensor((rows, width), "float32")):
         with T.Kernel(rows, is_cpu=True) as (row,):

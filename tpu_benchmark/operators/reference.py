@@ -6,14 +6,18 @@ import torch
 from torch.nn import functional as F
 
 PRECISIONS = {
-    "fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32,
-    "fp16_w4": torch.float16, "bf16_state_fp32": torch.bfloat16,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+    "fp32": torch.float32,
+    "fp16_w4": torch.float16,
+    "bf16_state_fp32": torch.bfloat16,
 }
 
 
 def fixtures(family, case, version, seed):
     identity = f"{version}/{case['id']}/{seed}".encode()
-    rng = np.random.Generator(np.random.PCG64(int.from_bytes(sha256(identity).digest()[:8], "little")))
+    rng = np.random.Generator(
+        np.random.PCG64(int.from_bytes(sha256(identity).digest()[:8], "little")))
     s = case["shape"]
     dtype = PRECISIONS[case["precision"]]
 
@@ -31,9 +35,11 @@ def fixtures(family, case, version, seed):
         return torch.from_numpy(rng.uniform(low, high, shape)).to(storage)
 
     def ffn(prefix, d, i):
-        return {"wg": rand(*prefix, d, i, fan_in=d),
-                "wu": rand(*prefix, d, i, fan_in=d),
-                "wd": rand(*prefix, i, d, fan_in=i)}
+        return {
+            "wg": rand(*prefix, d, i, fan_in=d),
+            "wu": rand(*prefix, d, i, fan_in=d),
+            "wd": rand(*prefix, i, d, fan_in=i)
+        }
 
     if family == "gemm":
         m, n, k = (s[key] for key in ("M", "N", "K"))
@@ -74,11 +80,16 @@ def fixtures(family, case, version, seed):
             begin += count
         x = {"pages": pages, "lengths": torch.tensor(lengths, dtype=torch.int32)}
         if family == "paged_decode":
-            x.update(q=rand(len(lengths), s["Hq"], s["D"]),
-                     k=rand(total, p, s["Hkv"], s["D"]), v=rand(total, p, s["Hkv"], s["D"]))
+            x.update(
+                q=rand(len(lengths), s["Hq"], s["D"]),
+                k=rand(total, p, s["Hkv"], s["D"]),
+                v=rand(total, p, s["Hkv"], s["D"]))
         else:
-            x.update(qc=rand(len(lengths), s["H"], s["R"]), qr=rand(len(lengths), s["H"], s["Dr"]),
-                     c=rand(total, p, s["R"]), p=rand(total, p, s["Dr"]))
+            x.update(
+                qc=rand(len(lengths), s["H"], s["R"]),
+                qr=rand(len(lengths), s["H"], s["Dr"]),
+                c=rand(total, p, s["R"]),
+                p=rand(total, p, s["Dr"]))
         for i, length in enumerate(lengths):
             end = length % p
             if end:
@@ -90,10 +101,14 @@ def fixtures(family, case, version, seed):
         b, t, hk, hv, dk, dv = (s[key] for key in ("B", "T", "Hk", "Hv", "Dk", "Dv"))
         q = F.normalize(rand(b, t, hk, dk, storage=torch.float64), dim=-1).to(dtype)
         k = F.normalize(rand(b, t, hk, dk, storage=torch.float64), dim=-1).to(dtype)
-        return {"q": q, "k": k, "v": rand(b, t, hv, dv),
-                "alpha": torch.exp(-uniform((b, t, hv), 0, .15)),
-                "beta": uniform((b, t, hv), 0, 1),
-                "initial": uniform((b, hv, dv, dk), -.01, .01)}
+        return {
+            "q": q,
+            "k": k,
+            "v": rand(b, t, hv, dv),
+            "alpha": torch.exp(-uniform((b, t, hv), 0, .15)),
+            "beta": uniform((b, t, hv), 0, 1),
+            "initial": uniform((b, hv, dv, dk), -.01, .01)
+        }
     if family == "moe":
         t, d, i, e, k = (s[key] for key in ("T", "D", "I", "E", "K"))
         x = rand(t, d)
@@ -107,12 +122,19 @@ def fixtures(family, case, version, seed):
         m, n, k, g = (s[key] for key in ("M", "N", "K", "G"))
         q = torch.from_numpy(rng.integers(0, 16, (n, (k + 1) // 2, 2), dtype=np.uint8))
         shape = (n, (k + g - 1) // g)
-        return {"a": rand(m, k), "packed": q[:, :, 0] + 16 * q[:, :, 1],
-                "scale": uniform(shape, .01, .04, torch.float16),
-                "zero": torch.from_numpy(rng.integers(4, 12, shape, dtype=np.uint8))}
+        return {
+            "a": rand(m, k),
+            "packed": q[:, :, 0] + 16 * q[:, :, 1],
+            "scale": uniform(shape, .01, .04, torch.float16),
+            "zero": torch.from_numpy(rng.integers(4, 12, shape, dtype=np.uint8))
+        }
     if family == "conv2d":
-        b, ci, co, h, w, r, c, groups = (s[key] for key in ("B", "Ci", "Co", "H", "W", "R", "S", "groups"))
-        return {"x": rand(b, ci, h, w), "w": rand(co, ci // groups, r, c, fan_in=ci // groups * r * c)}
+        b, ci, co, h, w, r, c, groups = (
+            s[key] for key in ("B", "Ci", "Co", "H", "W", "R", "S", "groups"))
+        return {
+            "x": rand(b, ci, h, w),
+            "w": rand(co, ci // groups, r, c, fan_in=ci // groups * r * c)
+        }
     if family == "csa_decode":
         h, d, hi, di, c, k, w = (s[key] for key in ("H", "D", "Hi", "Di", "C", "K", "W"))
         x = {"q": rand(h, d), "cache": rand(c, d), "local": rand(w, d)}
@@ -137,8 +159,13 @@ def fixtures(family, case, version, seed):
         for _ in range(19):
             r = r / (r.sum(dim=-1, keepdim=True) + eps)
             r = r / (r.sum(dim=-2, keepdim=True) + eps)
-        return {"x": rand(t, count, d), "u": rand(t, d), "a": a,
-                "r": r, "b": 2 * uniform((t, count), -1, 1).sigmoid()}
+        return {
+            "x": rand(t, count, d),
+            "u": rand(t, d),
+            "a": a,
+            "r": r,
+            "b": 2 * uniform((t, count), -1, 1).sigmoid()
+        }
     raise ValueError(family)
 
 
@@ -183,24 +210,29 @@ def reference(family, s, x):
         mask = torch.ones((s["Lq"], s["Lk"]), dtype=torch.bool)
         if s["mask"] == "causal_suffix":
             mask = mask.tril(s["Lk"] - s["Lq"])
-        return {"o": torch.stack([
-            _attention(q, x["k"][h // groups], x["v"][h // groups], s["D"] ** -0.5, mask)
-            for h, q in enumerate(x["q"])
-        ])}
+        return {
+            "o":
+                torch.stack([
+                    _attention(q, x["k"][h // groups], x["v"][h // groups], s["D"]**-0.5, mask)
+                    for h, q in enumerate(x["q"])
+                ])
+        }
     if family in {"paged_decode", "mla_decode"}:
         out = []
         for i, length in enumerate(x["lengths"].tolist()):
             if family == "paged_decode":
                 k, v = (_gather_pages(x, field, i, length) for field in ("k", "v"))
                 group = s["Hq"] // s["Hkv"]
-                out.append(torch.stack([
-                    _attention(q, k[:, h // group], v[:, h // group], s["D"] ** -0.5)
-                    for h, q in enumerate(x["q"][i])
-                ]))
+                out.append(
+                    torch.stack([
+                        _attention(q, k[:, h // group], v[:, h // group], s["D"]**-0.5)
+                        for h, q in enumerate(x["q"][i])
+                    ]))
             else:
                 c, p = (_gather_pages(x, field, i, length) for field in ("c", "p"))
                 scores = x["qc"][i].double() @ c.double().T + x["qr"][i].double() @ p.double().T
-                out.append(((scores * s.get("scale", 192 ** -0.5)).softmax(-1) @ c.double()).to(c.dtype))
+                out.append(
+                    ((scores * s.get("scale", 192**-0.5)).softmax(-1) @ c.double()).to(c.dtype))
         return {"o": torch.stack(out)}
     if family == "gdn":
         groups = s["Hv"] // s["Hk"]
@@ -224,8 +256,9 @@ def reference(family, s, x):
         values = torch.empty((s["T"], s["K"], s["D"]), dtype=torch.float64)
         for expert, assignments in groups.items():
             tokens, slots = zip(*assignments, strict=True)
-            values[tokens, slots] = _ffn(x["x"][list(tokens)],
-                                        *(x[name][expert] for name in ("wg", "wu", "wd"))).double()
+            values[tokens,
+                   slots] = _ffn(x["x"][list(tokens)],
+                                 *(x[name][expert] for name in ("wg", "wu", "wd"))).double()
         weights = x["logits"].double().gather(1, torch.tensor(routed)).softmax(-1)
         return {"y": (values * weights.unsqueeze(-1)).sum(1).to(x["x"].dtype)}
     if family == "w4a16":
@@ -238,8 +271,15 @@ def reference(family, s, x):
             decoded.append(row.half())
         return {"y": (x["a"].double() @ torch.stack(decoded).double()).half()}
     if family == "conv2d":
-        return {"y": F.conv2d(x["x"].double(), x["w"].double(), stride=s["stride"],
-                              padding=s["pad"], groups=s["groups"]).to(x["x"].dtype)}
+        return {
+            "y":
+                F.conv2d(
+                    x["x"].double(),
+                    x["w"].double(),
+                    stride=s["stride"],
+                    padding=s["pad"],
+                    groups=s["groups"]).to(x["x"].dtype)
+        }
     if family == "csa_decode":
         ids = x["ids"].tolist()
         if s["mode"] != "reuse":
@@ -247,10 +287,13 @@ def reference(family, s, x):
             picked = sorted(ids, key=lambda i: (-float(score[i]), i))[:s["K"]]
             ids = sorted(picked)
         kv = torch.cat((x["local"], x["cache"][ids])).double()
-        scores = (x["q"].double() @ kv.T) * s["D"] ** -0.5
-        log_denominator = torch.logaddexp(scores.logsumexp(-1, keepdim=True), x["sink"].double()[:, None])
-        return {"o": ((scores - log_denominator).exp() @ kv).to(x["q"].dtype),
-                "indices": torch.tensor(ids, dtype=torch.int32)}
+        scores = (x["q"].double() @ kv.T) * s["D"]**-0.5
+        log_denominator = torch.logaddexp(
+            scores.logsumexp(-1, keepdim=True), x["sink"].double()[:, None])
+        return {
+            "o": ((scores - log_denominator).exp() @ kv).to(x["q"].dtype),
+            "indices": torch.tensor(ids, dtype=torch.int32)
+        }
     if family == "msa_prefill":
         lq, lk, hkv, block, limit = (s[key] for key in ("Lq", "Lk", "Hkv", "S", "K"))
         indices = torch.full((lq, hkv, limit), -1, dtype=torch.int32)
@@ -260,14 +303,16 @@ def reference(family, s, x):
             length = lk - lq + i + 1
             for g in range(hkv):
                 scores = x["ki"][:length].double() @ x["qi"][i, g].double()
-                maxima = [float(scores[j:min(j + block, length)].max()) for j in range(0, length, block)]
+                maxima = [
+                    float(scores[j:min(j + block, length)].max()) for j in range(0, length, block)
+                ]
                 local = (length - 1) // block
                 earlier = sorted(range(local), key=lambda j: (-maxima[j], j))
                 order = sorted([local, *earlier[:limit - 1]])
                 indices[i, g, :len(order)] = torch.tensor(order, dtype=torch.int32)
                 keep = [j for j in range(length) if j // block in order]
                 hs = slice(g * group, (g + 1) * group)
-                o[hs, i] = _attention(x["q"][hs, i], x["k"][g, keep], x["v"][g, keep], s["D"] ** -0.5)
+                o[hs, i] = _attention(x["q"][hs, i], x["k"][g, keep], x["v"][g, keep], s["D"]**-0.5)
         return {"o": o, "indices": indices}
     if family == "mhc":
         src, a, r, b, u = (x[key].float() for key in ("x", "a", "r", "b", "u"))

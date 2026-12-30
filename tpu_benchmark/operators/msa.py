@@ -8,11 +8,13 @@ from .routing import row_topk
 
 def _copy_prefix(width):
     """Copy a dynamic number of columns using fixed-size DMA descriptors."""
+
     @T.macro
     def empty(Src, Dst, row, count):
         T.evaluate(0)
 
     def step(columns, smaller):
+
         @T.macro
         def copy(Src, Dst, row, count):
             if (count // columns) % 2:
@@ -20,6 +22,7 @@ def _copy_prefix(width):
                 start = (count // (2 * columns) * (2 * columns)) % (width - columns + 1)
                 T.ppl_copy(Src[row:row + 1, start:start + columns], Dst[0, start])
             smaller(Src, Dst, row, count)
+
         return copy
 
     impl = empty
@@ -30,11 +33,13 @@ def _copy_prefix(width):
 
 def _copy_current(block, lk, capacity):
     """Copy the visible prefix of the current KV block in at most log2(S)+1 DMAs per tensor."""
+
     @T.macro
     def empty(K, V, SelectedK, SelectedV, head, current, earlier, valid):
         T.evaluate(0)
 
     def step(rows, smaller):
+
         @T.macro
         def copy(K, V, SelectedK, SelectedV, head, current, earlier, valid):
             if (valid // rows) % 2:
@@ -44,6 +49,7 @@ def _copy_current(block, lk, capacity):
                 T.ppl_copy(K[src:src + rows, :], SelectedK[dst, 0])
                 T.ppl_copy(V[src:src + rows, :], SelectedV[dst, 0])
             smaller(K, V, SelectedK, SelectedV, head, current, earlier, valid)
+
         return copy
 
     impl = empty
@@ -106,7 +112,8 @@ def msa(lq, lk, hq, hkv, depth, index_depth, block, limit, dtype):
                     T.ppl_write_i32(Ids, dest, slot, -1)
 
     @T.macro
-    def attend(Q, K, V, SelectedK, SelectedV, Step, Ids, Out, head, row, current, earlier, valid, ranked):
+    def attend(Q, K, V, SelectedK, SelectedV, Step, Ids, Out, head, row, current, earlier, valid,
+               ranked):
         count = earlier * block + valid
         keys = T.alloc_shared((capacity, depth), dtype)
         values = T.alloc_shared((capacity, depth), dtype)
@@ -119,12 +126,17 @@ def msa(lq, lk, hq, hkv, depth, index_depth, block, limit, dtype):
         if previous:
             for slot in T.serial(earlier):
                 if ranked:
-                    bid = T.ppl_read_i32(Ids, row * hkv + head, slot, mutable=True) % max(1, previous)
-                    T.ppl_copy(K[head * lk + bid * block, 0], SelectedK[slot * block:slot * block + block, :])
-                    T.ppl_copy(V[head * lk + bid * block, 0], SelectedV[slot * block:slot * block + block, :])
+                    bid = T.ppl_read_i32(
+                        Ids, row * hkv + head, slot, mutable=True) % max(1, previous)
+                    T.ppl_copy(K[head * lk + bid * block, 0],
+                               SelectedK[slot * block:slot * block + block, :])
+                    T.ppl_copy(V[head * lk + bid * block, 0],
+                               SelectedV[slot * block:slot * block + block, :])
                 else:
-                    T.ppl_copy(K[head * lk + slot * block, 0], SelectedK[slot * block:slot * block + block, :])
-                    T.ppl_copy(V[head * lk + slot * block, 0], SelectedV[slot * block:slot * block + block, :])
+                    T.ppl_copy(K[head * lk + slot * block, 0],
+                               SelectedK[slot * block:slot * block + block, :])
+                    T.ppl_copy(V[head * lk + slot * block, 0],
+                               SelectedV[slot * block:slot * block + block, :])
         copy_current(K, V, SelectedK, SelectedV, head, current, earlier, valid)
         T.ppl_copy(SelectedK, keys)
         T.ppl_copy(SelectedV, values)
@@ -133,7 +145,7 @@ def msa(lq, lk, hq, hkv, depth, index_depth, block, limit, dtype):
         mask = T.alloc_shared((group, capacity), "float32")
         T.ppl_copy(Q[head * group, row * depth], query)
         T.ppl_gemm(query, keys, logits, transpose_B=True, accumulate=False)
-        T.ppl_mul_C(logits, logits, depth ** -0.5)
+        T.ppl_mul_C(logits, logits, depth**-0.5)
         T.ppl_copy(Step[0, (capacity - count) % capacity], mask)
         T.ppl_add(logits, logits, mask)
         maximum = T.alloc_shared((group, 1), "float32")
@@ -155,13 +167,15 @@ def msa(lq, lk, hq, hkv, depth, index_depth, block, limit, dtype):
         T.ppl_copy(raw, Out[head * group, row * depth])
 
     @T.prim_func
-    def kernel(Q: T.Tensor((hq, lq * depth), dtype), K: T.Tensor((hkv * lk, depth), dtype),
-               V: T.Tensor((hkv * lk, depth), dtype), QI: T.Tensor((lq, hkv * index_depth), dtype),
-               KI: T.Tensor((lk, index_depth), dtype), Maxima: T.Tensor((lq, rank_width), "float32"),
-               Ranked: T.Tensor((keep,), "int32"), Sorted: T.Tensor((keep,), "int32"),
-               Perm: T.Tensor((keep,), "int32"), Step: T.Tensor((group, 2 * capacity), "float32"),
-               SelectedK: T.Tensor((capacity, depth), dtype), SelectedV: T.Tensor((capacity, depth), dtype),
-               Out: T.Tensor((hq, lq * depth), dtype), Ids: T.Tensor((lq * hkv, limit), "int32")):
+    def kernel(Q: T.Tensor((hq, lq * depth), dtype), K: T.Tensor(
+        (hkv * lk, depth), dtype), V: T.Tensor((hkv * lk, depth), dtype), QI: T.Tensor(
+            (lq, hkv * index_depth), dtype), KI: T.Tensor((lk, index_depth), dtype),
+               Maxima: T.Tensor((lq, rank_width), "float32"), Ranked: T.Tensor(
+                   (keep,), "int32"), Sorted: T.Tensor((keep,), "int32"), Perm: T.Tensor(
+                       (keep,), "int32"), Step: T.Tensor((group, 2 * capacity), "float32"),
+               SelectedK: T.Tensor((capacity, depth), dtype), SelectedV: T.Tensor(
+                   (capacity, depth), dtype), Out: T.Tensor((hq, lq * depth), dtype), Ids: T.Tensor(
+                       (lq * hkv, limit), "int32")):
         with T.Kernel(1, is_cpu=True):
             half = T.alloc_shared((group, capacity), "float32")
             T.ppl_fill(half, 0.0)
@@ -185,35 +199,40 @@ def msa(lq, lk, hq, hkv, depth, index_depth, block, limit, dtype):
                         last = lk - lq + row
                         current = last // block
                         choose(Maxima, Ranked, Sorted, Perm, Ids, h, row, current, current, False)
-                        attend(Q, K, V, SelectedK, SelectedV, Step, Ids, Out, h, row,
-                               current, current, last % block + 1, False)
+                        attend(Q, K, V, SelectedK, SelectedV, Step, Ids, Out, h, row, current,
+                               current, last % block + 1, False)
                 if dense_rows < lq:
                     for i in T.serial(lq - dense_rows):
                         row = dense_rows + i
                         last = lk - lq + row
                         current = last // block
-                        choose(Maxima, Ranked, Sorted, Perm, Ids, h, row, current, limit - 1, rank_needed)
-                        attend(Q, K, V, SelectedK, SelectedV, Step, Ids, Out, h, row,
-                               current, limit - 1, last % block + 1, rank_needed)
+                        choose(Maxima, Ranked, Sorted, Perm, Ids, h, row, current, limit - 1,
+                               rank_needed)
+                        attend(Q, K, V, SelectedK, SelectedV, Step, Ids, Out, h, row, current,
+                               limit - 1, last % block + 1, rank_needed)
 
     return kernel
 
 
 def run(engine, s, x):
-    lq, lk, hq, hkv, d, di, block, limit = (s[key] for key in ("Lq", "Lk", "Hq", "Hkv", "D", "Di", "S", "K"))
+    lq, lk, hq, hkv, d, di, block, limit = (
+        s[key] for key in ("Lq", "Lk", "Hq", "Hkv", "D", "Di", "S", "K"))
     previous = (lk - 1) // block
     keep = max(1, min(limit - 1, previous))
     capacity = min(limit, previous + 1) * block
     q = x["q"]
     out = torch.empty_like(q, memory_format=torch.contiguous_format)
     indices = torch.empty((lq, hkv, limit), dtype=torch.int32)
-    scratch = (((lq, max(previous, 1)), torch.float32), ((keep,), torch.int32), ((keep,), torch.int32),
+    scratch = (((lq, max(previous,
+                         1)), torch.float32), ((keep,), torch.int32), ((keep,), torch.int32),
                ((keep,), torch.int32), ((hq // hkv, 2 * capacity), torch.float32),
                ((capacity, d), q.dtype), ((capacity, d), q.dtype))
-    engine.launch("msa_prefill", (lq, lk, hq, hkv, d, di, block, limit, common.TYPE_NAMES[q.dtype]),
-                  (q.reshape(hq, lq * d), x["k"].reshape(hkv * lk, d), x["v"].reshape(hkv * lk, d),
-                   x["qi"].reshape(lq, hkv * di), x["ki"]), (out.view(hq, lq * d), indices.view(lq * hkv, limit)),
-                  workspace=scratch)
+    engine.launch(
+        "msa_prefill", (lq, lk, hq, hkv, d, di, block, limit, common.TYPE_NAMES[q.dtype]),
+        (q.reshape(hq, lq * d), x["k"].reshape(hkv * lk, d), x["v"].reshape(
+            hkv * lk, d), x["qi"].reshape(lq, hkv * di), x["ki"]),
+        (out.view(hq, lq * d), indices.view(lq * hkv, limit)),
+        workspace=scratch)
     return {"o": out, "indices": indices}
 
 

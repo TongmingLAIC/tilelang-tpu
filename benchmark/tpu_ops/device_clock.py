@@ -24,5 +24,6 @@ def instrument(source, model, cores, calibration):
 }"""
     wrapper = wrapper.replace(start, start + before).replace(end, "  " + stop + after)
     header = Path(__file__).with_suffix(".h").read_text()
-    return (declarations + f"#define BENCH_DEVICE_CORES {cores}\n"
-            + ("#define BENCH_CALIBRATE_CLOCK 1\n" if calibration else "") + header + "\n" + entry + wrapper)
+    return (declarations + f"#define BENCH_DEVICE_CORES {cores}\n" +
+            ("#define BENCH_CALIBRATE_CLOCK 1\n" if calibration else "") + header + "\n" + entry +
+            wrapper)

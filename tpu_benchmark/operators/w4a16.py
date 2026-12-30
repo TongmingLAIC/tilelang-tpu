@@ -44,8 +44,8 @@ def w4a16(m, n, k, group, separate_accumulation):
         T.ppl_fill(acc, 0.0)
         for gid in T.serial(groups - 1):
             accumulate_group(A, B, Zero, Scale, acc, row, col, rows, cols, gid, group)
-        accumulate_group(A, B, Zero, Scale, acc, row, col, rows, cols,
-                         groups - 1, k - (groups - 1) * group)
+        accumulate_group(A, B, Zero, Scale, acc, row, col, rows, cols, groups - 1,
+                         k - (groups - 1) * group)
         T.ppl_copy(acc, out)
         T.ppl_copy(out, Y[row, col])
 
@@ -57,8 +57,8 @@ def w4a16(m, n, k, group, separate_accumulation):
 
     @T.prim_func
     def kernel(A: T.Tensor((m, k), "float16"), B: T.Tensor((n, packed_width), "uint8"),
-               Zero: T.Tensor((n, groups), "uint8"), Scale: T.Tensor((n, groups), "float16"),
-               Y: T.Tensor((m, n), "float16")):
+               Zero: T.Tensor((n, groups), "uint8"), Scale: T.Tensor(
+                   (n, groups), "float16"), Y: T.Tensor((m, n), "float16")):
         with T.Kernel(1, is_cpu=True):
             for mi in T.serial(full_m):
                 output_rows(A, B, Zero, Scale, Y, mi * block_m, block_m)

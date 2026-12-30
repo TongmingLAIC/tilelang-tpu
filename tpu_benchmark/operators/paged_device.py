@@ -11,7 +11,8 @@ def _tile_width(page, capacity):
     return page * min(capacity, max(1, 512 // page))
 
 
-def decode(batch, q_heads, kv_heads, depth, second_depth, page, pages, capacity, dtype, scale, latent):
+def decode(batch, q_heads, kv_heads, depth, second_depth, page, pages, capacity, dtype, scale,
+           latent):
     group = q_heads // kv_heads
     tile = _tile_width(page, capacity)
 
@@ -44,13 +45,16 @@ def decode(batch, q_heads, kv_heads, depth, second_depth, page, pages, capacity,
                 pid = T.ppl_read_i32(Pages, batch_id, (begin + valid) // page) % pages
                 for r in T.serial(tail):
                     slot = valid // page * page + r
-                    T.ppl_copy(K[pid * page + r:pid * page + r + 1, head * depth:head * depth + depth],
-                               KS[slot, 0])
-                    T.ppl_copy(V[pid * page + r:pid * page + r + 1,
-                                 head * second_depth:head * second_depth + second_depth], VS[slot, 0])
+                    T.ppl_copy(
+                        K[pid * page + r:pid * page + r + 1, head * depth:head * depth + depth],
+                        KS[slot, 0])
+                    T.ppl_copy(
+                        V[pid * page + r:pid * page + r + 1,
+                          head * second_depth:head * second_depth + second_depth], VS[slot, 0])
 
     @T.macro
-    def accumulate(K, V, Pages, KS, VS, Step, q, qr, maximum, denom, weighted, b, h, begin, valid, partial):
+    def accumulate(K, V, Pages, KS, VS, Step, q, qr, maximum, denom, weighted, b, h, begin, valid,
+                   partial):
         pack(K, V, Pages, KS, VS, b, h, begin, valid, partial)
         k = T.alloc_shared((tile, depth), dtype)
         v = T.alloc_shared((tile, second_depth), dtype)
@@ -128,34 +132,38 @@ def decode(batch, q_heads, kv_heads, depth, second_depth, page, pages, capacity,
                     T.ppl_fill(denom, 0.0)
                     T.ppl_fill(weighted, 0.0)
                     for j in T.serial(length // tile):
-                        accumulate(K, V, Pages, KS, VS, Step, q, qr, maximum, denom, weighted,
-                                   b, h, j * tile, tile, False)
+                        accumulate(K, V, Pages, KS, VS, Step, q, qr, maximum, denom, weighted, b, h,
+                                   j * tile, tile, False)
                     if length % tile > 0:
-                        accumulate(K, V, Pages, KS, VS, Step, q, qr, maximum, denom, weighted,
-                                   b, h, length // tile * tile, length % tile, True)
+                        accumulate(K, V, Pages, KS, VS, Step, q, qr, maximum, denom, weighted, b, h,
+                                   length // tile * tile, length % tile, True)
                     result = T.alloc_shared((group, depth), dtype)
                     T.ppl_copy(weighted, result)
                     T.ppl_copy(result, Y[b * q_heads + h * group, 0])
 
     if latent:
+
         @T.prim_func
-        def kernel(Q: T.Tensor((batch * q_heads, depth), dtype),
-                   QR: T.Tensor((batch * q_heads, second_depth), dtype),
-                   C: T.Tensor((pages * page, depth), dtype),
-                   R: T.Tensor((pages * page, second_depth), dtype),
-                   Pages: T.Tensor((batch, capacity), "int32"), Lengths: T.Tensor((batch, 1), "int32"),
-                   KS: T.Tensor((tile, depth), dtype), VS: T.Tensor((tile, second_depth), dtype),
-                   Step: T.Tensor((group, 2 * tile), "float32"), Y: T.Tensor((batch * q_heads, depth), dtype)):
+        def kernel(Q: T.Tensor((batch * q_heads, depth), dtype), QR: T.Tensor(
+            (batch * q_heads, second_depth), dtype), C: T.Tensor((pages * page, depth), dtype),
+                   R: T.Tensor((pages * page, second_depth), dtype), Pages: T.Tensor(
+                       (batch, capacity), "int32"), Lengths: T.Tensor(
+                           (batch, 1), "int32"), KS: T.Tensor((tile, depth), dtype),
+                   VS: T.Tensor((tile, second_depth), dtype), Step: T.Tensor(
+                       (group, 2 * tile), "float32"), Y: T.Tensor((batch * q_heads, depth), dtype)):
             compute(Q, QR, C, R, Pages, Lengths, KS, VS, Step, Y)
     else:
+
         @T.prim_func
-        def kernel(Q: T.Tensor((batch * q_heads, depth), dtype),
-                   K: T.Tensor((pages * page, kv_heads * depth), dtype),
-                   V: T.Tensor((pages * page, kv_heads * depth), dtype),
-                   Pages: T.Tensor((batch, capacity), "int32"), Lengths: T.Tensor((batch, 1), "int32"),
-                   KS: T.Tensor((tile, depth), dtype), VS: T.Tensor((tile, depth), dtype),
-                   Step: T.Tensor((group, 2 * tile), "float32"), Y: T.Tensor((batch * q_heads, depth), dtype)):
+        def kernel(Q: T.Tensor((batch * q_heads, depth), dtype), K: T.Tensor(
+            (pages * page, kv_heads * depth), dtype), V: T.Tensor(
+                (pages * page, kv_heads * depth), dtype), Pages: T.Tensor(
+                    (batch, capacity), "int32"), Lengths: T.Tensor(
+                        (batch, 1), "int32"), KS: T.Tensor((tile, depth), dtype), VS: T.Tensor(
+                            (tile, depth), dtype), Step: T.Tensor((group, 2 * tile), "float32"),
+                   Y: T.Tensor((batch * q_heads, depth), dtype)):
             compute(Q, Q, K, V, Pages, Lengths, KS, VS, Step, Y)
+
     return kernel
 
 
@@ -167,8 +175,8 @@ def _run(engine, s, x, latent):
     table, lengths = x["pages"], x["lengths"]
     # Validate addresses before launch. The original table and lengths are
     # passed unchanged; each work item follows its active pages on the device.
-    if (table.ndim != 2 or table.size(0) != batch or tuple(lengths.shape) != (batch,)
-            or table.dtype != torch.int32 or lengths.dtype != torch.int32):
+    if (table.ndim != 2 or table.size(0) != batch or tuple(lengths.shape) != (batch,) or
+            table.dtype != torch.int32 or lengths.dtype != torch.int32):
         raise ValueError("paged decode requires a batch of int32 page tables and lengths")
     capacity = table.size(1)
     if bool(((lengths <= 0) | (lengths > capacity * page_size)).any()):
@@ -179,18 +187,22 @@ def _run(engine, s, x, latent):
     kv_heads = 1 if latent else k.size(2)
     second_depth = v.size(-1)
     tile = _tile_width(page_size, capacity)
-    scale = s.get("scale", 192 ** -0.5) if latent else depth ** -0.5
+    scale = s.get("scale", 192**-0.5) if latent else depth**-0.5
     args = (batch, heads, kv_heads, depth, second_depth, page_size, page_count, capacity,
             common.TYPE_NAMES[q.dtype], scale, latent)
     inputs = [q.reshape(-1, depth)]
     if latent:
         inputs.append(x["qr"].reshape(-1, second_depth))
-    inputs.extend((k.reshape(page_count * page_size, -1), v.reshape(page_count * page_size, -1),
-                   table, lengths.view(batch, 1)))
+    inputs.extend((k.reshape(page_count * page_size,
+                             -1), v.reshape(page_count * page_size,
+                                            -1), table, lengths.view(batch, 1)))
     result = torch.empty_like(q, memory_format=torch.contiguous_format)
-    engine.launch("paged_attention", args, tuple(inputs), (result.view(-1, depth),),
-                  workspace=(((tile, depth), q.dtype), ((tile, second_depth), q.dtype),
-                             ((heads // kv_heads, 2 * tile), torch.float32)))
+    engine.launch(
+        "paged_attention",
+        args,
+        tuple(inputs), (result.view(-1, depth),),
+        workspace=(((tile, depth), q.dtype), ((tile, second_depth), q.dtype),
+                   ((heads // kv_heads, 2 * tile), torch.float32)))
     return {"o": result}
 
 

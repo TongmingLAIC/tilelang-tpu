@@ -9,6 +9,7 @@ import zipfile
 import numpy as np
 
 from .catalog import WORKLOADS, definitions, workloads
+
 TOLERANCES = {
     "fp16": (0.002, 0.02),
     "bf16": (0.008, 0.03),
@@ -16,10 +17,17 @@ TOLERANCES = {
     "fp32_rmsnorm": (2e-5, 2e-4),
     "fp32_gdn": (1e-4, 1e-3),
 }
-DTYPES = {"fp16": np.dtype("<f2"), "bf16": np.dtype("<u2"), "fp32": np.dtype("<f4"),
-          "fp32_rmsnorm": np.dtype("<f4"), "fp32_gdn": np.dtype("<f4"),
-          "int32": np.dtype("<i4")}
+DTYPES = {
+    "fp16": np.dtype("<f2"),
+    "bf16": np.dtype("<u2"),
+    "fp32": np.dtype("<f4"),
+    "fp32_rmsnorm": np.dtype("<f4"),
+    "fp32_gdn": np.dtype("<f4"),
+    "int32": np.dtype("<i4")
+}
 NRMSE_LIMIT = 0.02
+
+
 def output_contract(family, case):
     shape = case["shape"].copy()
     if "lengths" in shape:
@@ -59,8 +67,10 @@ def compare(want, got, shape, dtype, *, exact=False):
         want, got = want.view(bits), got.view(bits)
     if dtype == "int32" or exact:
         mismatches = int(np.count_nonzero(want != got))
-        return dict(passed=not mismatches, reasons=["exact_values"] if mismatches else [],
-                    mismatched_elements=mismatches)
+        return dict(
+            passed=not mismatches,
+            reasons=["exact_values"] if mismatches else [],
+            mismatched_elements=mismatches)
 
     ref = values(want, dtype)
     val = values(got, dtype)
@@ -77,18 +87,30 @@ def compare(want, got, shape, dtype, *, exact=False):
         reasons.append("elementwise_error")
     if nrmse is not None and nrmse > NRMSE_LIMIT:
         reasons.append("tensor_nrmse")
-    return dict(passed=not reasons, reasons=reasons, error_elements=bad, atol=atol, rtol=rtol,
-                max_abs_error=float(error.max()), reference_rms=rms, nrmse=nrmse)
+    return dict(
+        passed=not reasons,
+        reasons=reasons,
+        error_elements=bad,
+        atol=atol,
+        rtol=rtol,
+        max_abs_error=float(error.max()),
+        reference_rms=rms,
+        nrmse=nrmse)
 
 
 def verify(contract, reference, candidate, *, exact=False):
     if set(reference.files) != set(contract) or len(reference.files) != len(contract):
         raise ValueError("reference output names mismatch the frozen tensor contract")
     if set(candidate.files) != set(contract) or len(candidate.files) != len(contract):
-        return dict(passed=False, reason="output_names", expected=sorted(contract),
-                    candidate=sorted(candidate.files))
-    outputs = {name: compare(reference[name], candidate[name], shape, dtype, exact=exact)
-               for name, (shape, dtype) in contract.items()}
+        return dict(
+            passed=False,
+            reason="output_names",
+            expected=sorted(contract),
+            candidate=sorted(candidate.files))
+    outputs = {
+        name: compare(reference[name], candidate[name], shape, dtype, exact=exact)
+        for name, (shape, dtype) in contract.items()
+    }
     return dict(passed=all(result["passed"] for result in outputs.values()), outputs=outputs)
 
 
@@ -101,14 +123,18 @@ def audit(candidate_path, reference_path, manifest_path, case_id):
     if not all(zipfile.is_zipfile(BytesIO(raw)) for raw in (ref_data, got_data)):
         raise ValueError("reference and candidate must be NPZ archives")
     with (
-        np.load(BytesIO(ref_data), allow_pickle=False) as reference,
-        np.load(BytesIO(got_data), allow_pickle=False) as candidate,
+            np.load(BytesIO(ref_data), allow_pickle=False) as reference,
+            np.load(BytesIO(got_data), allow_pickle=False) as candidate,
     ):
         result = verify(contract, reference, candidate, exact=case["family"] == "row_gather")
-    return dict(case=case_id, schema_version=1, nrmse_limit=NRMSE_LIMIT,
-                manifest_sha256=sha256(manifest_bytes).hexdigest(),
-                reference_sha256=sha256(ref_data).hexdigest(),
-                candidate_sha256=sha256(got_data).hexdigest(), **result)
+    return dict(
+        case=case_id,
+        schema_version=1,
+        nrmse_limit=NRMSE_LIMIT,
+        manifest_sha256=sha256(manifest_bytes).hexdigest(),
+        reference_sha256=sha256(ref_data).hexdigest(),
+        candidate_sha256=sha256(got_data).hexdigest(),
+        **result)
 
 
 if __name__ == "__main__":

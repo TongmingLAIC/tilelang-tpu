@@ -35,14 +35,16 @@ def moe(tokens, width, intermediate, experts, k, dtype):
         T.ppl_sync()
 
     @T.prim_func
-    def kernel(X: T.Tensor((tokens, width), dtype), Logits: T.Tensor((tokens, experts), "float32"),
-               Gate: T.Tensor((experts, width, 1, intermediate), dtype),
-               Up: T.Tensor((experts, width, 1, intermediate), dtype),
-               Down: T.Tensor((experts, intermediate, 1, width), dtype),
-               Ids: T.Tensor((tokens, k), "int32"), Weights: T.Tensor((tokens, k), "float32"),
-               Offsets: T.Tensor((experts + 1, 1), "int32"), Cursor: T.Tensor((experts, 1), "int32"),
-               Position: T.Tensor((tokens, k), "int32"), PackedX: T.Tensor((routes, width), dtype),
-               PackedY: T.Tensor((routes, width), dtype), Y: T.Tensor((tokens, width), dtype)):
+    def kernel(X: T.Tensor((tokens, width), dtype), Logits: T.Tensor(
+        (tokens, experts), "float32"), Gate: T.Tensor((experts, width, 1, intermediate), dtype),
+               Up: T.Tensor((experts, width, 1, intermediate), dtype), Down: T.Tensor(
+                   (experts, intermediate, 1, width), dtype), Ids: T.Tensor(
+                       (tokens, k), "int32"), Weights: T.Tensor(
+                           (tokens, k), "float32"), Offsets: T.Tensor(
+                               (experts + 1, 1), "int32"), Cursor: T.Tensor((experts, 1), "int32"),
+               Position: T.Tensor((tokens, k), "int32"), PackedX: T.Tensor(
+                   (routes, width), dtype), PackedY: T.Tensor((routes, width), dtype), Y: T.Tensor(
+                       (tokens, width), dtype)):
         with T.Kernel(1, is_cpu=True):
             for block in T.serial(tokens // router_tile):
                 route_rows(Logits, Ids, Weights, block * router_tile, router_tile)
@@ -100,6 +102,7 @@ def moe(tokens, width, intermediate, experts, k, dtype):
                     T.ppl_add(total, total, out)
                 T.ppl_copy(total, raw)
                 T.ppl_copy(raw, Y[t, 0])
+
     return kernel
 
 
@@ -113,12 +116,14 @@ def run(engine, s, x):
     routes = tokens * k
     y = torch.empty_like(values)
     scratch = (((tokens, k), torch.int32), ((tokens, k), torch.float32),
-               ((experts + 1, 1), torch.int32), ((experts, 1), torch.int32), ((tokens, k), torch.int32),
-               ((routes, width), values.dtype), ((routes, width), values.dtype))
-    engine.launch("moe", (tokens, width, intermediate, experts, k, common.TYPE_NAMES[values.dtype]),
-                  (values, logits, x["wg"].view(experts, width, 1, intermediate),
-                   x["wu"].view(experts, width, 1, intermediate),
-                   x["wd"].view(experts, intermediate, 1, width)), (y,), workspace=scratch)
+               ((experts + 1, 1), torch.int32), ((experts, 1), torch.int32),
+               ((tokens, k), torch.int32), ((routes, width), values.dtype), ((routes, width),
+                                                                             values.dtype))
+    engine.launch(
+        "moe", (tokens, width, intermediate, experts, k, common.TYPE_NAMES[values.dtype]),
+        (values, logits, x["wg"].view(experts, width, 1, intermediate), x["wu"].view(
+            experts, width, 1, intermediate), x["wd"].view(experts, intermediate, 1, width)), (y,),
+        workspace=scratch)
     return {"y": y}
 
 

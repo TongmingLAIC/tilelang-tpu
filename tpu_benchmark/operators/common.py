@@ -61,7 +61,12 @@ def paged(pool, table, length):
 class Engine:
     """Own every compiled PrimFunc used by one process, runtime and backend."""
 
-    def __init__(self, runtime, backend="tpukernel", sources=None, dispatch=None, schedule="default"):
+    def __init__(self,
+                 runtime,
+                 backend="tpukernel",
+                 sources=None,
+                 dispatch=None,
+                 schedule="default"):
         import tilelang
 
         self.tilelang = tilelang
@@ -86,13 +91,13 @@ class Engine:
             self.dispatches += 1
             return
         if key not in self.compiled:
-            symbol = "baseline_" + method + "_" + hashlib.sha256(repr(key).encode()).hexdigest()[:12]
+            symbol = "baseline_" + method + "_" + hashlib.sha256(
+                repr(key).encode()).hexdigest()[:12]
             program = build(method, arguments).with_attr("global_symbol", symbol)
             count = len(outputs)
             indices = -1 if count == 1 else list(range(-count, 0))
             kernel = self.tilelang.compile(
-                program, out_idx=indices, target=self.target, runtime_mode=self.runtime
-            )
+                program, out_idx=indices, target=self.target, runtime_mode=self.runtime)
             if self.sources is not None:
                 digest = hashlib.sha256(kernel.artifact.kernel_source.encode()).hexdigest()
                 if self.sources.get(repr(key)) != digest:

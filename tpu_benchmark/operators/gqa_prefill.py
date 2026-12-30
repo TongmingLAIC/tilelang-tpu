@@ -23,7 +23,7 @@ def prefill(q_heads, kv_heads, q_len, kv_len, depth, dtype, causal):
         T.ppl_copy(Q[head * q_len + start, 0], q)
         T.ppl_copy(K[head // group * kv_len, 0], k)
         T.ppl_gemm(q, k, scores, transpose_B=True, accumulate=False)
-        T.ppl_mul_C(scores, scores, depth ** -0.5)
+        T.ppl_mul_C(scores, scores, depth**-0.5)
         if causal:
             mask = T.alloc_shared((rows, kv_len), "float32")
             T.ppl_copy(Mask[start, 0], mask)
@@ -62,13 +62,12 @@ def prefill(q_heads, kv_heads, q_len, kv_len, depth, dtype, causal):
                 attend(Q, K, V, Mask, Out, head, whole * q_tile, max(1, tail))
 
     if causal:
+
         @T.prim_func
-        def kernel(Q: T.Tensor((q_heads * q_len, depth), dtype),
-                   K: T.Tensor((kv_heads * kv_len, depth), dtype),
-                   V: T.Tensor((kv_heads * kv_len, depth), dtype),
-                   Step: T.Tensor((1, 2 * kv_len), "float32"),
-                   Mask: T.Tensor((q_len, kv_len), "float32"),
-                   Out: T.Tensor((q_heads * q_len, depth), dtype)):
+        def kernel(Q: T.Tensor((q_heads * q_len, depth), dtype), K: T.Tensor(
+            (kv_heads * kv_len, depth), dtype), V: T.Tensor((kv_heads * kv_len, depth), dtype),
+                   Step: T.Tensor((1, 2 * kv_len), "float32"), Mask: T.Tensor(
+                       (q_len, kv_len), "float32"), Out: T.Tensor((q_heads * q_len, depth), dtype)):
             with T.Kernel(1, is_cpu=True):
                 step = T.alloc_shared((1, kv_len), "float32")
                 T.ppl_fill(step, 0.0)
@@ -83,13 +82,14 @@ def prefill(q_heads, kv_heads, q_len, kv_len, depth, dtype, causal):
                     T.ppl_copy(Step[0:1, offset:offset + kv_len], Mask[row, 0])
                 all_heads(Q, K, V, Mask, Out)
     else:
+
         @T.prim_func
-        def kernel(Q: T.Tensor((q_heads * q_len, depth), dtype),
-                   K: T.Tensor((kv_heads * kv_len, depth), dtype),
-                   V: T.Tensor((kv_heads * kv_len, depth), dtype),
+        def kernel(Q: T.Tensor((q_heads * q_len, depth), dtype), K: T.Tensor(
+            (kv_heads * kv_len, depth), dtype), V: T.Tensor((kv_heads * kv_len, depth), dtype),
                    Out: T.Tensor((q_heads * q_len, depth), dtype)):
             with T.Kernel(1, is_cpu=True):
                 all_heads(Q, K, V, Q, Out)
+
     return kernel
 
 
@@ -100,9 +100,13 @@ def run(engine, s, x):
     causal = s["mask"] == "causal_suffix"
     args = (q_heads, kv_heads, q_len, kv_len, depth, common.TYPE_NAMES[q.dtype], causal)
     output = torch.empty_like(q, memory_format=torch.contiguous_format)
-    workspace = (((1, 2 * kv_len), torch.float32), ((q_len, kv_len), torch.float32)) if causal else ()
-    engine.launch("gqa_prefill", args, (q.reshape(-1, depth), k.reshape(-1, depth), v.reshape(-1, depth)),
-                  (output.view(-1, depth),), workspace=workspace)
+    workspace = (((1, 2 * kv_len), torch.float32), ((q_len, kv_len),
+                                                    torch.float32)) if causal else ()
+    engine.launch(
+        "gqa_prefill",
+        args, (q.reshape(-1, depth), k.reshape(-1, depth), v.reshape(-1, depth)),
+        (output.view(-1, depth),),
+        workspace=workspace)
     return {"o": output}
 
 

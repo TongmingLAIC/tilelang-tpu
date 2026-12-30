@@ -26,7 +26,8 @@ def workloads(path=WORKLOADS):
             raise ValueError(f"line {index}: invalid or duplicate case ID {name}")
         if case["precision"] not in spec["precision"]:
             raise ValueError(f"{name}: precision not registered for {family}")
-        if not set(spec["axes"]) <= set(shape) or not set(shape) <= set(spec["axes"] + spec["optional_axes"]):
+        if not set(spec["axes"]) <= set(shape) or not set(shape) <= set(spec["axes"] +
+                                                                        spec["optional_axes"]):
             raise ValueError(f"{name}: shape axes do not match {family}")
         for key, value in shape.items():
             if type(value) is int and (value < 0 or (value == 0 and key not in {"A", "pad"})):
@@ -35,7 +36,8 @@ def workloads(path=WORKLOADS):
             lengths = shape["lengths"]
             if not lengths or any(type(n) is not int or n < 1 for n in lengths):
                 raise ValueError(f"{name}: lengths must contain positive integers")
-            if shape.get("pool_pages", sum(lengths)) < sum((n + shape["P"] - 1) // shape["P"] for n in lengths):
+            if shape.get("pool_pages", sum(lengths)) < sum(
+                (n + shape["P"] - 1) // shape["P"] for n in lengths):
                 raise ValueError(f"{name}: page pool is smaller than its request table")
         if family in {"gqa_prefill", "paged_decode", "msa_prefill"} and shape["Hq"] % shape["Hkv"]:
             raise ValueError(f"{name}: query head count must divide into KV groups")
@@ -47,7 +49,8 @@ def workloads(path=WORKLOADS):
             raise ValueError(f"{name}: W4A16 requires groups divisible by 32")
         if case["model"] not in {"rv", "tpukernel"}:
             raise ValueError(f"{name}: unknown programming model")
-        if case["scope"] not in {"resident", "complete"} or case["split"] not in {"development", "public_validation"}:
+        if case["scope"] not in {"resident", "complete"
+                                } or case["split"] not in {"development", "public_validation"}:
             raise ValueError(f"{name}: unknown measurement boundary or split")
         cases[name] = case
     return cases

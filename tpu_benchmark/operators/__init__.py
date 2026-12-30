@@ -26,8 +26,8 @@ so a second backend reuses the same programs instead of a copy.
 ``run_operator(engine, family, shape, inputs)`` is the dispatch used by the worker and
 by the edge checks. The CPU reference lives in :mod:`tpu_benchmark.operators.reference`.
 """
-from . import (csa, common, conv2d, ffn, gather, gemm, gdn, gqa_prefill, mhc, mla_decode,
-               moe, msa, norm, paged_decode, reference, w4a16)
+from . import (csa, common, conv2d, ffn, gather, gemm, gdn, gqa_prefill, mhc, mla_decode, moe, msa,
+               norm, paged_decode, reference, w4a16)
 
 MODULES = (csa, conv2d, ffn, gather, gemm, gdn, gqa_prefill, mhc, mla_decode, moe, msa, norm,
            paged_decode, w4a16)
@@ -48,5 +48,7 @@ def run_operator(engine, family, shape, inputs):
     return OPERATORS[family](engine, shape, inputs)
 
 
-__all__ = ["BACKENDS", "Engine", "MODULES", "OPERATORS", "PROGRAMS", "build_program", "common",
-           "fixtures", "reference", "run_operator"]
+__all__ = [
+    "BACKENDS", "Engine", "MODULES", "OPERATORS", "PROGRAMS", "build_program", "common", "fixtures",
+    "reference", "run_operator"
+]

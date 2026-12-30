@@ -68,8 +68,8 @@ def matmul(batch, m, n, k, bm, bn, bk, dtype, result_dtype):
             output_tile(A, B, Y, i, mi, n // bn, rows, max(1, nr))
 
     @T.prim_func
-    def kernel(A: T.Tensor((batch * m, k), dtype), B: T.Tensor((batch * k, n), dtype),
-               Y: T.Tensor((batch * m, n), result_dtype)):
+    def kernel(A: T.Tensor((batch * m, k), dtype), B: T.Tensor((batch * k, n), dtype), Y: T.Tensor(
+        (batch * m, n), result_dtype)):
         with T.Kernel(batch, is_cpu=True) as (i,):
             for mi in T.serial(m // bm):
                 output_row(A, B, Y, i, mi, bm)
@@ -94,8 +94,8 @@ def device_gemm(engine, x, w, dtype=None):
     out_dtype = dtype or x.dtype
     bm, bn, bk = device_matmul_tiles(k, x.dtype, engine.schedule)
     result = torch.empty((batch * m, n), dtype=out_dtype)
-    args = (batch, m, n, k, min(m, bm), min(n, bn), bk,
-            common.TYPE_NAMES[x.dtype], common.TYPE_NAMES[out_dtype])
+    args = (batch, m, n, k, min(m, bm), min(n, bn), bk, common.TYPE_NAMES[x.dtype],
+            common.TYPE_NAMES[out_dtype])
     engine.launch("matmul", args, (x.reshape(batch * m, k), w.reshape(batch * k, n)), (result,))
     return result if matrix else result.view(batch, m, n)
 

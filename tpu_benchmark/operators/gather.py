@@ -10,6 +10,7 @@ from . import common
 
 
 def gather_program(rows, count, width, dtype):
+
     @T.prim_func
     def kernel(Table: T.Tensor((rows, width), dtype), Index: T.Tensor((count, 1), "uint32"),
                Out: T.Tensor((count, width), dtype)):

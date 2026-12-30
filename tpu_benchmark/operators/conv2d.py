@@ -19,11 +19,10 @@ def conv2d(batch, ci, co, height, width, kh, kw, stride, pad, groups, dtype):
     ow = (width + 2 * pad - kw) // stride + 1
 
     @T.prim_func
-    def kernel(X: T.Tensor((1, batch * ci, height, width), dtype),
-               W: T.Tensor((co, in_group * kh * kw), dtype),
-               Padded: T.Tensor((1, batch * ci, ph, pw), dtype),
-               Weights: T.Tensor((kh * kw * co, in_group), dtype),
-               Y: T.Tensor((1, batch * co, oh, ow), dtype)):
+    def kernel(X: T.Tensor((1, batch * ci, height, width), dtype), W: T.Tensor(
+        (co, in_group * kh * kw), dtype), Padded: T.Tensor((1, batch * ci, ph, pw), dtype),
+               Weights: T.Tensor((kh * kw * co, in_group), dtype), Y: T.Tensor(
+                   (1, batch * co, oh, ow), dtype)):
         with T.Kernel(1, is_cpu=True):
             zeros = T.alloc_shared((bk, pw), dtype)
             T.ppl_fill(zeros, 0.0)
@@ -38,8 +37,7 @@ def conv2d(batch, ci, co, height, width, kh, kw, stride, pad, groups, dtype):
             else:
                 for ix in T.serial(width):
                     px = (ix + pad) % stride * phase_width + (ix + pad) // stride
-                    T.ppl_copy(X[0, 0:batch * ci, 0:height, ix:ix + 1],
-                               Padded[0, 0, pad, px])
+                    T.ppl_copy(X[0, 0:batch * ci, 0:height, ix:ix + 1], Padded[0, 0, pad, px])
 
             for tap in T.serial(kh * kw):
                 for ic in T.serial(in_group):
@@ -59,9 +57,10 @@ def conv2d(batch, ci, co, height, width, kh, kw, stride, pad, groups, dtype):
                                 for kb in T.serial(in_group // bk):
                                     oc = group_batch % groups * out_group + mb * bm
                                     T.ppl_copy(Weights[(ry * kw + rx) * co + oc, kb * bk], a)
-                                    T.ppl_copy(Padded[0, group_batch * in_group + kb * bk,
-                                                      oy * stride + ry,
-                                                      rx % stride * phase_width + rx // stride], x)
+                                    T.ppl_copy(
+                                        Padded[0, group_batch * in_group + kb * bk,
+                                               oy * stride + ry,
+                                               rx % stride * phase_width + rx // stride], x)
                                     T.ppl_gemm(a, x, acc, accumulate=True)
                         T.ppl_copy(acc, out)
                         T.ppl_copy(out, Y[0, group_batch * out_group + mb * bm, oy, 0])
@@ -80,10 +79,11 @@ def run(engine, s, x):
     dtype = x["x"].dtype
     y = torch.empty((b, co, oh, ow), dtype=dtype)
     args = (b, ci, co, h, w, kh, kw, stride, pad, groups, common.TYPE_NAMES[dtype])
-    engine.launch("conv2d", args,
-                  (x["x"].reshape(1, b * ci, h, w), x["w"].reshape(co, -1)),
-                  (y.view(1, b * co, oh, ow),),
-                  workspace=(((1, b * ci, ph, pw), dtype), ((kh * kw * co, in_group), dtype)))
+    engine.launch(
+        "conv2d",
+        args, (x["x"].reshape(1, b * ci, h, w), x["w"].reshape(co, -1)),
+        (y.view(1, b * co, oh, ow),),
+        workspace=(((1, b * ci, ph, pw), dtype), ((kh * kw * co, in_group), dtype)))
     return {"y": y}
 
 

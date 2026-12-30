@@ -58,7 +58,7 @@ def csa(mode, heads, depth, index_heads, index_depth, pool, candidates, keep, wi
         T.ppl_copy(Q, q)
         T.ppl_copy(KV, kv)
         T.ppl_gemm(q, kv, scores, transpose_B=True, accumulate=False)
-        T.ppl_mul_C(scores, scores, depth ** -0.5)
+        T.ppl_mul_C(scores, scores, depth**-0.5)
         T.ppl_copy(Sink, sink)
         T.ppl_reduce_max(scores, maximum, dim=1)
         T.ppl_max(maximum, maximum, sink)
@@ -79,41 +79,50 @@ def csa(mode, heads, depth, index_heads, index_depth, pool, candidates, keep, wi
         T.ppl_copy(out, Out)
 
     if mode == "reuse":
+
         @T.prim_func
-        def kernel(Q: T.Tensor((heads, depth), dtype), Cache: T.Tensor((pool, depth), dtype),
-                   Local: T.Tensor((window, depth), dtype), Sink: T.Tensor((heads, 1), "float32"),
-                   IDs: T.Tensor((keep,), "int32"), Gathered: T.Tensor((keep, depth), dtype),
-                   KV: T.Tensor((tokens, depth), dtype), Out: T.Tensor((heads, depth), dtype),
-                   Selected: T.Tensor((keep,), "int32")):
+        def kernel(Q: T.Tensor((heads, depth), dtype), Cache: T.Tensor(
+            (pool, depth), dtype), Local: T.Tensor((window, depth), dtype), Sink: T.Tensor(
+                (heads, 1), "float32"), IDs: T.Tensor((keep,), "int32"), Gathered: T.Tensor(
+                    (keep, depth), dtype), KV: T.Tensor((tokens, depth), dtype), Out: T.Tensor(
+                        (heads, depth), dtype), Selected: T.Tensor((keep,), "int32")):
             with T.Kernel(1, is_cpu=True):
                 T.ppl_copy(IDs, Selected)
                 attend(Q, Cache, Local, Sink, IDs, Gathered, KV, Out)
     elif mode == "full":
+
         @T.prim_func
-        def kernel(Q: T.Tensor((heads, depth), dtype), Cache: T.Tensor((pool, depth), dtype),
-                   Local: T.Tensor((window, depth), dtype), Sink: T.Tensor((heads, 1), "float32"),
-                   QI: T.Tensor((index_heads, index_depth), dtype), KI: T.Tensor((pool, index_depth), dtype),
-                   Weight: T.Tensor((index_heads, 1), "float32"), Score: T.Tensor((pool,), "float32"),
-                   BestValues: T.Tensor((keep,), "float32"), BestPositions: T.Tensor((keep,), "int32"),
-                   SortPositions: T.Tensor((keep,), "int32"), Gathered: T.Tensor((keep, depth), dtype),
-                   KV: T.Tensor((tokens, depth), dtype), Out: T.Tensor((heads, depth), dtype),
-                   Selected: T.Tensor((keep,), "int32")):
+        def kernel(Q: T.Tensor((heads, depth), dtype), Cache: T.Tensor(
+            (pool, depth), dtype), Local: T.Tensor((window, depth), dtype), Sink: T.Tensor(
+                (heads, 1), "float32"), QI: T.Tensor((index_heads, index_depth), dtype),
+                   KI: T.Tensor((pool, index_depth), dtype), Weight: T.Tensor(
+                       (index_heads, 1), "float32"), Score: T.Tensor(
+                           (pool,), "float32"), BestValues: T.Tensor((keep,), "float32"),
+                   BestPositions: T.Tensor((keep,), "int32"), SortPositions: T.Tensor(
+                       (keep,), "int32"), Gathered: T.Tensor((keep, depth), dtype), KV: T.Tensor(
+                           (tokens, depth), dtype), Out: T.Tensor(
+                               (heads, depth), dtype), Selected: T.Tensor((keep,), "int32")):
             with T.Kernel(1, is_cpu=True):
                 rank(QI, KI, Weight, Score, BestValues, BestPositions)
                 row_topk(Selected, SortPositions, BestPositions, keep, False, 1, keep)
                 attend(Q, Cache, Local, Sink, Selected, Gathered, KV, Out)
     else:
+
         @T.prim_func
-        def kernel(Q: T.Tensor((heads, depth), dtype), Cache: T.Tensor((pool, depth), dtype),
-                   Local: T.Tensor((window, depth), dtype), Sink: T.Tensor((heads, 1), "float32"),
-                   QI: T.Tensor((index_heads, index_depth), dtype), KI: T.Tensor((pool, index_depth), dtype),
-                   Weight: T.Tensor((index_heads, 1), "float32"), IDs: T.Tensor((candidates,), "int32"),
-                   Ordered: T.Tensor((candidates,), "int32"), OrderPositions: T.Tensor((candidates,), "int32"),
-                   Keys: T.Tensor((candidates, index_depth), dtype), Score: T.Tensor((candidates,), "float32"),
-                   BestValues: T.Tensor((keep,), "float32"), BestPositions: T.Tensor((keep,), "int32"),
-                   BestIDs: T.Tensor((keep,), "int32"), SortPositions: T.Tensor((keep,), "int32"),
-                   Gathered: T.Tensor((keep, depth), dtype), KV: T.Tensor((tokens, depth), dtype),
-                   Out: T.Tensor((heads, depth), dtype), Selected: T.Tensor((keep,), "int32")):
+        def kernel(Q: T.Tensor((heads, depth), dtype), Cache: T.Tensor(
+            (pool, depth), dtype), Local: T.Tensor((window, depth), dtype), Sink: T.Tensor(
+                (heads, 1), "float32"), QI: T.Tensor((index_heads, index_depth), dtype),
+                   KI: T.Tensor((pool, index_depth), dtype), Weight: T.Tensor(
+                       (index_heads, 1), "float32"), IDs: T.Tensor((candidates,), "int32"),
+                   Ordered: T.Tensor((candidates,), "int32"), OrderPositions: T.Tensor(
+                       (candidates,), "int32"), Keys: T.Tensor(
+                           (candidates, index_depth), dtype), Score: T.Tensor(
+                               (candidates,), "float32"), BestValues: T.Tensor(
+                                   (keep,), "float32"), BestPositions: T.Tensor((keep,), "int32"),
+                   BestIDs: T.Tensor((keep,), "int32"), SortPositions: T.Tensor(
+                       (keep,), "int32"), Gathered: T.Tensor((keep, depth), dtype), KV: T.Tensor(
+                           (tokens, depth), dtype), Out: T.Tensor(
+                               (heads, depth), dtype), Selected: T.Tensor((keep,), "int32")):
             with T.Kernel(1, is_cpu=True):
                 # Give stable Top-K increasing physical row IDs as its tie order.
                 row_topk(Ordered, OrderPositions, IDs, candidates, False, 1, candidates)
@@ -122,6 +131,7 @@ def csa(mode, heads, depth, index_heads, index_depth, pool, candidates, keep, wi
                 T.ppl_gather(BestIDs, Ordered, BestPositions, candidates)
                 row_topk(Selected, SortPositions, BestIDs, keep, False, 1, keep)
                 attend(Q, Cache, Local, Sink, Selected, Gathered, KV, Out)
+
     return kernel
 
 
@@ -130,10 +140,10 @@ def run(engine, s, x):
     heads, depth, pool, keep, window = (s[key] for key in ("H", "D", "C", "K", "W"))
     candidates = {"full": pool, "reindex": s["A"], "reuse": keep}[mode]
     ids = x["ids"]
-    if (ids.dtype != torch.int32 or ids.shape != (candidates,) or candidates < keep or
-            bool(((ids < 0) | (ids >= pool)).any()) or
-            (mode == "reuse" and bool((ids[1:] <= ids[:-1]).any())) or
-            (mode != "reuse" and ids.unique().numel() != candidates)):
+    if (ids.dtype != torch.int32 or ids.shape != (candidates,) or candidates < keep or bool(
+        ((ids < 0) | (ids >= pool)).any()) or (mode == "reuse" and bool(
+            (ids[1:] <= ids[:-1]).any())) or
+        (mode != "reuse" and ids.unique().numel() != candidates)):
         raise ValueError("expected distinct valid compressed-cache row IDs")
 
     dtype = x["q"].dtype
@@ -147,14 +157,16 @@ def run(engine, s, x):
     if mode in ("reindex", "reuse"):
         inputs.append(ids)
     if mode != "reuse":
-        workspace.extend((((candidates,), torch.float32), ((keep,), torch.float32), ((keep,), torch.int32)))
+        workspace.extend(
+            (((candidates,), torch.float32), ((keep,), torch.float32), ((keep,), torch.int32)))
         if mode == "reindex":
             workspace.append(((keep,), torch.int32))
         workspace.append(((keep,), torch.int32))
     workspace.extend((((keep, depth), dtype), ((window + keep, depth), dtype)))
     out = torch.empty_like(x["q"])
     chosen = torch.empty((keep,), dtype=torch.int32)
-    args = (mode, heads, depth, s["Hi"], s["Di"], pool, candidates, keep, window, common.TYPE_NAMES[dtype])
+    args = (mode, heads, depth, s["Hi"], s["Di"], pool, candidates, keep, window,
+            common.TYPE_NAMES[dtype])
     engine.launch("csa_decode", args, tuple(inputs), (out, chosen), workspace=tuple(workspace))
     return {"o": out, "indices": chosen}
 

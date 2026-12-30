@@ -12,14 +12,27 @@ from .operators.reference import fixtures, reference
 
 DIAGNOSTICS = {
     "gdn": ("gdn", "bf16_state_fp32", dict(B=2, T=4, Hk=1, Hv=2, Dk=16, Dv=7)),
-    "paged": ("paged_decode", "fp16", dict(Hq=4, Hkv=2, D=16, P=4, lengths=[3, 9], locality="scrambled")),
-    "decode_small_weights": ("paged_decode", "fp16", dict(Hq=2, Hkv=1, D=16, P=16, lengths=[513],
-                                                          locality="scrambled")),
-    "prefill_small_weights": ("gqa_prefill", "fp16", dict(Hq=2, Hkv=1, D=16, Lq=3, Lk=513,
-                                                           mask="causal_suffix")),
-    "conv": ("conv2d", "fp16", dict(B=2, Ci=6, Co=10, H=5, W=7, R=3, S=3, stride=1, pad=1, groups=2)),
-    "csa": ("csa_decode", "bf16", dict(H=4, D=16, Hi=3, Di=16, C=17, S=2, K=4, W=4,
-                                    mode="reindex", locality="uniform", A=10)),
+    "paged": ("paged_decode", "fp16",
+              dict(Hq=4, Hkv=2, D=16, P=4, lengths=[3, 9], locality="scrambled")),
+    "decode_small_weights": ("paged_decode", "fp16",
+                             dict(Hq=2, Hkv=1, D=16, P=16, lengths=[513], locality="scrambled")),
+    "prefill_small_weights": ("gqa_prefill", "fp16",
+                              dict(Hq=2, Hkv=1, D=16, Lq=3, Lk=513, mask="causal_suffix")),
+    "conv":
+        ("conv2d", "fp16", dict(B=2, Ci=6, Co=10, H=5, W=7, R=3, S=3, stride=1, pad=1, groups=2)),
+    "csa": ("csa_decode", "bf16",
+            dict(
+                H=4,
+                D=16,
+                Hi=3,
+                Di=16,
+                C=17,
+                S=2,
+                K=4,
+                W=4,
+                mode="reindex",
+                locality="uniform",
+                A=10)),
     "msa": ("msa_prefill", "bf16", dict(Lq=4, Lk=13, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
     "msa_local": ("msa_prefill", "bf16", dict(Lq=1, Lk=9, Hq=4, Hkv=2, D=16, Di=8, S=4, K=2)),
     "mhc": ("mhc", "bf16", dict(T=3, D=33, S=4)),
@@ -41,7 +54,8 @@ def check_indexing(engine):
     torch.testing.assert_close(run_operator(engine, "w4a16", s, x)["y"], original, rtol=0, atol=0)
     table = torch.arange(16, dtype=torch.float32).view(4, 4).bfloat16()
     indices = torch.tensor([3, 0, 3, 1], dtype=torch.int32)
-    torch.testing.assert_close(gather(engine, table, indices), table[indices.long()], rtol=0, atol=0)
+    torch.testing.assert_close(
+        gather(engine, table, indices), table[indices.long()], rtol=0, atol=0)
     try:
         gather(engine, table, torch.tensor([4]))
     except ValueError:
@@ -75,9 +89,9 @@ def check_small_probabilities(engine):
 
 
 def check_input_layouts(engine):
-    for name, keys in (("conv", ("x", "w")), ("paged", ("q", "k", "v")),
-                       ("prefill_small_weights", ("q",)), ("msa", ("q", "k", "v", "qi")),
-                       ("gdn", ("initial",)), ("mhc", ("x", "r"))):
+    for name, keys in (("conv", ("x", "w")), ("paged", ("q", "k", "v")), ("prefill_small_weights",
+                                                                          ("q",)),
+                       ("msa", ("q", "k", "v", "qi")), ("gdn", ("initial",)), ("mhc", ("x", "r"))):
         family = DIAGNOSTICS[name][0]
         s, x = case(name)
         expected = run_operator(engine, family, s, x)
@@ -116,7 +130,8 @@ def check_state_and_attention(engine):
         if tail:
             x["v"][page, tail:] = -0.75
             x["k"][page, tail:] = -0.75
-    torch.testing.assert_close(run_operator(engine, "paged_decode", s, x)["o"], original, rtol=0, atol=0)
+    torch.testing.assert_close(
+        run_operator(engine, "paged_decode", s, x)["o"], original, rtol=0, atol=0)
     x["pages"][0, 0] = -1
     try:
         run_operator(engine, "paged_decode", s, x)
@@ -137,7 +152,8 @@ def check_state_and_attention(engine):
     expected = reference("csa_decode", s, x)
     torch.testing.assert_close(actual["indices"], x["ids"].sort().values[:s["K"]])
     torch.testing.assert_close(actual["o"], expected["o"], rtol=0.03, atol=0.008)
-    torch.testing.assert_close(actual["o"], torch.full_like(actual["o"], 0.5), rtol=0.03, atol=0.008)
+    torch.testing.assert_close(
+        actual["o"], torch.full_like(actual["o"], 0.5), rtol=0.03, atol=0.008)
     x["qi"][:, 0] = 1
     x["ki"][:, 0] = torch.arange(s["C"])
     ranked = run_operator(engine, "csa_decode", s, x)
@@ -174,7 +190,8 @@ def check_msa_local_block(engine):
         shape = dict(s, K=count)
         ids = torch.tensor(chosen, dtype=torch.int32).expand(s["Lq"], s["Hkv"], count)
         expected = torch.full_like(x["q"], value)
-        for output in (run_operator(engine, "msa_prefill", shape, x), reference("msa_prefill", shape, x)):
+        for output in (run_operator(engine, "msa_prefill", shape,
+                                    x), reference("msa_prefill", shape, x)):
             torch.testing.assert_close(output["indices"], ids, rtol=0, atol=0)
             torch.testing.assert_close(output["o"], expected, rtol=0.03, atol=0.008)
 
@@ -220,10 +237,15 @@ def main():
     check_add_rmsnorm(engine)
     check_small_probabilities(engine)
     check_input_layouts(engine)
-    passed = ["msa_local_block", "mhc_coefficients", "add_rmsnorm_outputs", "small_probabilities", "input_layouts",
-              *check_indexing(engine), *check_state_and_attention(engine)]
-    print("EDGE_RESULT " + json.dumps({"model": args.backend, "passed": passed,
-                                       "sources": engine.source_hashes()}))
+    passed = [
+        "msa_local_block", "mhc_coefficients", "add_rmsnorm_outputs", "small_probabilities",
+        "input_layouts", *check_indexing(engine), *check_state_and_attention(engine)
+    ]
+    print("EDGE_RESULT " + json.dumps({
+        "model": args.backend,
+        "passed": passed,
+        "sources": engine.source_hashes()
+    }))
 
 
 if __name__ == "__main__":

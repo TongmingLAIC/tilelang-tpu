@@ -17,9 +17,8 @@ def validate_device_samples(timing, samples_us, cores, repeats):
         if not isinstance(intervals, list) or len(intervals) != cores or cores < 1:
             raise ValueError("missing device timestamps for a participating core")
         for pair in intervals:
-            if (not isinstance(pair, list) or len(pair) != 2
-                    or any(type(tick) is not int for tick in pair)
-                    or not 0 < pair[0] < pair[1]):
+            if (not isinstance(pair, list) or len(pair) != 2 or
+                    any(type(tick) is not int for tick in pair) or not 0 < pair[0] < pair[1]):
                 raise ValueError("invalid per-core device timestamps")
         start = min(pair[0] for pair in intervals)
         stop = max(pair[1] for pair in intervals)

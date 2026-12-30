@@ -52,11 +52,18 @@ def test_native_runner_cannot_skip_validation(tmp_path):
 
 
 def test_device_samples_cover_the_whole_multicore_launch():
-    clock = {"source": "device RISC-V time CSR", "tick_hz": 50_000_000,
-             "samples": [[[50, 125], [55, 150]], [[205, 295], [200, 250]]]}
+    clock = {
+        "source": "device RISC-V time CSR",
+        "tick_hz": 50_000_000,
+        "samples": [[[50, 125], [55, 150]], [[205, 295], [200, 250]]]
+    }
     validate_device_samples(clock, [2.0, 1.9], cores=2, repeats=2)
     with pytest.raises(ValueError, match="unrecognized device clock source"):
-        validate_device_samples({**clock, "source": "host steady clock"}, [2.0, 1.9], cores=2, repeats=2)
+        validate_device_samples({
+            **clock, "source": "host steady clock"
+        }, [2.0, 1.9],
+                                cores=2,
+                                repeats=2)
     with pytest.raises(ValueError, match="50 MHz"):
         validate_device_samples({**clock, "tick_hz": 1_000_000_000}, [2.0, 1.9], cores=2, repeats=2)
     with pytest.raises(ValueError, match="first-to-last"):
@@ -64,15 +71,22 @@ def test_device_samples_cover_the_whole_multicore_launch():
     with pytest.raises(ValueError, match="participating core"):
         validate_device_samples(clock, [2.0, 1.9], cores=3, repeats=2)
     with pytest.raises(ValueError, match="went backwards"):
-        validate_device_samples({**clock, "samples": list(reversed(clock["samples"]))},
-                                [1.9, 2.0], cores=2, repeats=2)
+        validate_device_samples({
+            **clock, "samples": list(reversed(clock["samples"]))
+        }, [1.9, 2.0],
+                                cores=2,
+                                repeats=2)
 
 
 def test_resume_does_not_accept_a_worker_receipt_without_controller_exit(tmp_path, monkeypatch):
     case = workloads()["gather_m128_d128_ordered"]
-    sampling = dict(resident_warmups=16, resident_repeats=64,
-                    complete_warmups=run.COMPLETE_WARMUPS, complete_repeats=run.COMPLETE_REPEATS)
-    args = SimpleNamespace(out=tmp_path, runtime="pcie", block=7, resume=True, queue=tmp_path / "queue", **sampling)
+    sampling = dict(
+        resident_warmups=16,
+        resident_repeats=64,
+        complete_warmups=run.COMPLETE_WARMUPS,
+        complete_repeats=run.COMPLETE_REPEATS)
+    args = SimpleNamespace(
+        out=tmp_path, runtime="pcie", block=7, resume=True, queue=tmp_path / "queue", **sampling)
     identity = {"test": "resume"}
     monkeypatch.setattr(run, "identity", lambda: identity)
 
@@ -91,8 +105,15 @@ def test_resume_does_not_accept_a_worker_receipt_without_controller_exit(tmp_pat
     worker_dir.mkdir(parents=True)
     worker_receipt = {"status": "passed", "sample_us": [33]}
     run.put(worker_dir / "receipt.json", worker_receipt)
-    accepted = {"runtime": "pcie", "case": case["id"], "schedule": "default", "seed": 73,
-                "block": 7, "status": "passed", "returncode": 0}
+    accepted = {
+        "runtime": "pcie",
+        "case": case["id"],
+        "schedule": "default",
+        "seed": 73,
+        "block": 7,
+        "status": "passed",
+        "returncode": 0
+    }
     index = tmp_path / "pcie-index-7.json"
     run.put(index, [accepted])
 
@@ -119,18 +140,33 @@ def test_report_shows_the_reason_for_each_missing_backend(tmp_path):
     fingerprint = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     run.put(tmp_path / "provenance.json", {"identity": identity, "sha256": fingerprint})
     run.put(tmp_path / "cmodel-index.json", [])
-    run.put(tmp_path / "pcie-plan-1.json", {
-        "sampling": dict(resident_warmups=16, resident_repeats=64,
-                         complete_warmups=run.COMPLETE_WARMUPS, complete_repeats=run.COMPLETE_REPEATS),
-        "timing": "call",
-        "tasks": [[name, "default", seed, backend] for seed in (73, 2026) for backend in run.BACKENDS],
-    })
+    run.put(
+        tmp_path / "pcie-plan-1.json", {
+            "sampling":
+                dict(
+                    resident_warmups=16,
+                    resident_repeats=64,
+                    complete_warmups=run.COMPLETE_WARMUPS,
+                    complete_repeats=run.COMPLETE_REPEATS),
+            "timing":
+                "call",
+            "tasks": [
+                [name, "default", seed, backend] for seed in (73, 2026) for backend in run.BACKENDS
+            ],
+        })
 
     assert board_blocks(tmp_path) == [1]
     run.put(tmp_path / "pcie-index-1.json", [
-        {"runtime": "pcie", "case": name, "schedule": "default", "seed": 73,
-         "block": 1, "backend": "tpukernel", "status": "infrastructure_error",
-         "error": "PCIe worker timed out or left a live descendant"},
+        {
+            "runtime": "pcie",
+            "case": name,
+            "schedule": "default",
+            "seed": 73,
+            "block": 1,
+            "backend": "tpukernel",
+            "status": "infrastructure_error",
+            "error": "PCIe worker timed out or left a live descendant"
+        },
     ])
     report = render(measure(tmp_path, cases, [1]))
 
@@ -140,13 +176,24 @@ def test_report_shows_the_reason_for_each_missing_backend(tmp_path):
 
 def test_report_requires_a_shared_batch_to_count_a_backend_pair():
     name = "gemm_trace_m1_n4096_k4096"
-    rows = [dict(case=name, family="gemm", schedule=schedule, backend=backend,
-                 scope="complete", cmodel_statuses=["passed", "passed"],
-                 block_medians_us={block: 1000}, median_us=1000)
-            for schedule in ("default", "wide_k")
-            for block, backend in enumerate(run.BACKENDS, start=1)]
-    result = dict(rows=rows, coverage={"board_dates": []}, sampling={},
-                  backend_cases={backend: 1 for backend in run.BACKENDS})
+    rows = [
+        dict(
+            case=name,
+            family="gemm",
+            schedule=schedule,
+            backend=backend,
+            scope="complete",
+            cmodel_statuses=["passed", "passed"],
+            block_medians_us={block: 1000},
+            median_us=1000)
+        for schedule in ("default", "wide_k")
+        for block, backend in enumerate(run.BACKENDS, start=1)
+    ]
+    result = dict(
+        rows=rows,
+        coverage={"board_dates": []},
+        sampling={},
+        backend_cases={backend: 1 for backend in run.BACKENDS})
 
     report = render(result)
 
@@ -162,9 +209,16 @@ def test_catalog_matches_registered_workloads():
 def test_device_report_uses_microseconds_and_only_shared_batches():
     name = "gather_m128_d128_ordered"
     rows = [
-        dict(case=name, family="row_gather", schedule="default", backend=backend,
-             scope="device", block_medians_us={1: latency, extra: 9999})
-        for backend, latency, extra in (("tpukernel", 12.5, 2), ("rv", 15.25, 3))
+        dict(
+            case=name,
+            family="row_gather",
+            schedule="default",
+            backend=backend,
+            scope="device",
+            block_medians_us={
+                1: latency,
+                extra: 9999
+            }) for backend, latency, extra in (("tpukernel", 12.5, 2), ("rv", 15.25, 3))
     ]
     report = render(dict(rows=rows, coverage={"board_dates": []}))
 
@@ -184,13 +238,17 @@ def test_list_does_not_require_an_sdk(tmp_path):
     env = {**os.environ, "BM1690E_PYTHON": sys.executable}
     env.pop("PPL_PROJECT_ROOT", None)
     name = "gather_m128_d128_ordered"
-    result = subprocess.run([CATALOG.parent / "env.sh", "list", "--backend", "both",
-                             "--timing", "device", "--case", name],
-                            check=True, cwd=tmp_path, env=env, text=True, capture_output=True)
+    result = subprocess.run([
+        CATALOG.parent / "env.sh", "list", "--backend", "both", "--timing", "device", "--case", name
+    ],
+                            check=True,
+                            cwd=tmp_path,
+                            env=env,
+                            text=True,
+                            capture_output=True)
     cases = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [(case["id"], case["model"], case["scope"]) for case in cases] == [
-        (name, backend, "device") for backend in run.BACKENDS
-    ]
+    assert [(case["id"], case["model"], case["scope"]) for case in cases
+           ] == [(name, backend, "device") for backend in run.BACKENDS]
 
 
 def test_saved_report_links_to_catalog_and_design(tmp_path):

@@ -11,7 +11,6 @@ from ..operators import build_program
 from ..operators.common import initialize_output
 from .device_timing import validate_device_samples
 
-
 SAMPLES = re.compile(r"^TPU_BENCH_SAMPLES_US=(\[.*\])$", re.M)
 DEVICE_SAMPLES = re.compile(r"^TPU_BENCH_DEVICE_SAMPLES_US=(\[.*\])$", re.M)
 DEVICE_TIMING = re.compile(r"^TPU_BENCH_DEVICE_TIMING=(\{.*\})$", re.M)
@@ -24,7 +23,16 @@ def tensor_bytes(tensor):
 
 
 class ResidentCall:
-    def __init__(self, case, runtime, directory, warmups, repeats, backend, *, device_timing=False,
+
+    def __init__(self,
+                 case,
+                 runtime,
+                 directory,
+                 warmups,
+                 repeats,
+                 backend,
+                 *,
+                 device_timing=False,
                  validate=None):
         if (warmups or repeats) and validate is None:
             raise ValueError("repeated launches require a first-output validator")
@@ -44,21 +52,35 @@ class ResidentCall:
         import torch
 
         directory = self.directory
-        spec = {"op": "matmul" if method == "matmul" else method,
-                "shape": list(self.case["shape"].values())}
+        spec = {
+            "op": "matmul" if method == "matmul" else method,
+            "shape": list(self.case["shape"].values())
+        }
         if self.runtime == "pcie":
             previous = directory.parent / "cmodel"
             source = previous / "kernel.c"
             audit = previous / "command-epoch-audit.json"
-            require_board_source({"case": spec, "model": self.backend, "implementation": "tilelang"},
-                                 source.read_text(), digest(source), json.loads(audit.read_bytes()) if audit.is_file() else None)
+            require_board_source({
+                "case": spec,
+                "model": self.backend,
+                "implementation": "tilelang"
+            }, source.read_text(), digest(source),
+                                 json.loads(audit.read_bytes()) if audit.is_file() else None)
         program = build_program(method, arguments)
-        self.build = build_runner(spec, {}, directory, os.environ["PPL_PROJECT_ROOT"], self.backend,
-                                  self.runtime, "tilelang", program=program, device_timing=self.device_timing)
-        self.build["physical_tensors"] = [
-            {"shape": list(x.shape), "dtype": str(x.dtype).removeprefix("torch."), "bytes": x.numel() * x.element_size()}
-            for x in (*inputs, *outputs)
-        ]
+        self.build = build_runner(
+            spec, {},
+            directory,
+            os.environ["PPL_PROJECT_ROOT"],
+            self.backend,
+            self.runtime,
+            "tilelang",
+            program=program,
+            device_timing=self.device_timing)
+        self.build["physical_tensors"] = [{
+            "shape": list(x.shape),
+            "dtype": str(x.dtype).removeprefix("torch."),
+            "bytes": x.numel() * x.element_size()
+        } for x in (*inputs, *outputs)]
 
         names = []
         for index, tensor in enumerate((*inputs, *outputs)):
@@ -69,8 +91,11 @@ class ResidentCall:
             path.write_bytes(raw)
             names.append(f"{path.name} {len(raw)}\n")
         if workspace:
-            scratch = [{"shape": list(shape), "dtype": str(dtype).removeprefix("torch."),
-                        "bytes": math.prod(shape) * dtype.itemsize} for shape, dtype in workspace]
+            scratch = [{
+                "shape": list(shape),
+                "dtype": str(dtype).removeprefix("torch."),
+                "bytes": math.prod(shape) * dtype.itemsize
+            } for shape, dtype in workspace]
             if any(entry["bytes"] <= 0 for entry in scratch):
                 raise ValueError("device workspace must have positive size")
             self.build["device_workspace"] = scratch
@@ -98,11 +123,17 @@ class ResidentCall:
             return self.validate(outputs)
 
         try:
-            args = [directory / "runner", directory / "module.so", manifest, self.warmups, self.repeats]
+            args = [
+                directory / "runner", directory / "module.so", manifest, self.warmups, self.repeats
+            ]
             if self.validate is not None:
                 args.append("--validate")
-            log = command(args, directory, "native-run", timeout=160,
-                          validate=check_first if self.validate is not None else None)
+            log = command(
+                args,
+                directory,
+                "native-run",
+                timeout=160,
+                validate=check_first if self.validate is not None else None)
             if self.validate is None:
                 load_outputs("out")
             load_outputs("final")
@@ -112,7 +143,8 @@ class ResidentCall:
                     if not stamps or not samples:
                         raise RuntimeError("native runner did not return on-device timestamps")
                     self.timing, self.samples = json.loads(stamps[1]), json.loads(samples[1])
-                    validate_device_samples(self.timing, self.samples, self.build["cores"], self.repeats)
+                    validate_device_samples(self.timing, self.samples, self.build["cores"],
+                                            self.repeats)
             else:
                 match = SAMPLES.search(log)
                 if match is None:

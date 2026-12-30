@@ -10,8 +10,8 @@ def mhc(tokens, streams, width, tile):
     last_column = full_tiles * tile
 
     @T.macro
-    def add_source(X, W, source_row, column, weight_row, weight_column,
-                   raw, activation, coefficient, product, total):
+    def add_source(X, W, source_row, column, weight_row, weight_column, raw, activation,
+                   coefficient, product, total):
         T.ppl_copy(X[source_row, column], raw)
         T.ppl_copy(raw, activation)
         T.ppl_copy(W[weight_row, weight_column], coefficient)
@@ -31,8 +31,8 @@ def mhc(tokens, streams, width, tile):
 
         T.ppl_fill(total, 0.0)
         for source in T.serial(streams):
-            add_source(X, A, token * streams + source, column, token, source,
-                       raw, activation, coefficient, product, total)
+            add_source(X, A, token * streams + source, column, token, source, raw, activation,
+                       coefficient, product, total)
         T.ppl_copy(total, raw)
         T.ppl_copy(raw, Z[token, column])
 
@@ -40,8 +40,8 @@ def mhc(tokens, streams, width, tile):
             T.ppl_fill(total, 0.0)
             for source in T.serial(streams):
                 source_row = token * streams + source
-                add_source(X, R, source_row, column, source_row, destination,
-                           raw, activation, coefficient, product, total)
+                add_source(X, R, source_row, column, source_row, destination, raw, activation,
+                           coefficient, product, total)
             T.ppl_copy(B[token, destination], coefficient)
             T.ppl_mul(product, update, coefficient)
             T.ppl_add(total, total, product)
@@ -49,13 +49,11 @@ def mhc(tokens, streams, width, tile):
             T.ppl_copy(raw, Y[token * streams + destination, column])
 
     @T.prim_func
-    def kernel(X: T.Tensor((tokens * streams, width), "bfloat16"),
-               U: T.Tensor((tokens, width), "bfloat16"),
-               A: T.Tensor((tokens, streams), "float32"),
-               R: T.Tensor((tokens * streams, streams), "float32"),
-               B: T.Tensor((tokens, streams), "float32"),
-               Z: T.Tensor((tokens, width), "bfloat16"),
-               Y: T.Tensor((tokens * streams, width), "bfloat16")):
+    def kernel(X: T.Tensor((tokens * streams, width), "bfloat16"), U: T.Tensor(
+        (tokens, width), "bfloat16"), A: T.Tensor((tokens, streams), "float32"), R: T.Tensor(
+            (tokens * streams, streams), "float32"), B: T.Tensor((tokens, streams), "float32"),
+               Z: T.Tensor((tokens, width), "bfloat16"), Y: T.Tensor((tokens * streams, width),
+                                                                     "bfloat16")):
         with T.Kernel(tokens, is_cpu=True) as (token,):
             for block in T.serial(full_tiles):
                 mix_columns(X, U, A, R, B, Z, Y, token, block * tile, tile)
@@ -69,9 +67,10 @@ def run(engine, s, x):
     z = torch.empty_like(x["u"])
     y = torch.empty_like(x["x"], memory_format=torch.contiguous_format)
     engine.launch(
-        "mhc", (tokens, streams, width, 512),
-        (x["x"].reshape(tokens * streams, width), x["u"], x["a"],
-         x["r"].reshape(tokens * streams, streams), x["b"]),
+        "mhc",
+        (tokens, streams, width, 512),
+        (x["x"].reshape(tokens * streams, width), x["u"], x["a"], x["r"].reshape(
+            tokens * streams, streams), x["b"]),
         (z, y.view(tokens * streams, width)),
     )
     return {"z": z, "y": y}

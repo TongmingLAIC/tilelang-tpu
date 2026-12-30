@@ -8,6 +8,7 @@ from . import common
 def replicate_rows(rows):
     """Copy row zero to all value rows using disjoint, doubling device DMA transfers."""
     if rows == 1:
+
         @T.macro
         def expand(table):
             T.evaluate(0)
@@ -19,6 +20,7 @@ def replicate_rows(rows):
         def expand(table):
             expand_prefix(table)
             T.ppl_copy(table[:, :rows - prefix, :, :], table[:, prefix:rows, :, :])
+
     return expand
 
 
@@ -36,16 +38,15 @@ def gdn(batch, tokens, key_heads, value_heads, dk, dv, dtype):
             T.ppl_copy(raw, local)
 
     @T.prim_func
-    def kernel(Q: T.Tensor((1, 1, batch * tokens, key_heads * dk), dtype),
-               K: T.Tensor((1, 1, batch * tokens, key_heads * dk), dtype),
-               V: T.Tensor((batch * tokens * value_heads, dv, 1, 1), dtype),
-               A: T.Tensor((1, 1, batch * tokens, value_heads), "float32"),
-               B: T.Tensor((1, 1, batch * tokens, value_heads), "float32"),
-               S: T.Tensor((batch * value_heads * dv, dk), "float32"),
-               QK: T.Tensor((1, dv, tokens, 2 * dk), dtype),
-               AB: T.Tensor((1, dv, tokens, 2), "float32"),
-               O: T.Tensor((batch * tokens * value_heads, dv, 1, 1), dtype),
-               End: T.Tensor((batch * value_heads * dv, dk), "float32")):
+    def kernel(Q: T.Tensor((1, 1, batch * tokens, key_heads * dk), dtype), K: T.Tensor(
+        (1, 1, batch * tokens, key_heads * dk), dtype), V: T.Tensor(
+            (batch * tokens * value_heads, dv, 1, 1), dtype), A: T.Tensor(
+                (1, 1, batch * tokens, value_heads), "float32"),
+               B: T.Tensor((1, 1, batch * tokens, value_heads), "float32"), S: T.Tensor(
+                   (batch * value_heads * dv, dk), "float32"), QK: T.Tensor(
+                       (1, dv, tokens, 2 * dk), dtype), AB: T.Tensor((1, dv, tokens, 2), "float32"),
+               O: T.Tensor((batch * tokens * value_heads, dv, 1, 1), dtype), End: T.Tensor(
+                   (batch * value_heads * dv, dk), "float32")):
         with T.Kernel(1, is_cpu=True):
             for h in T.serial(batch * value_heads):
                 request = h // value_heads
@@ -56,8 +57,10 @@ def gdn(batch, tokens, key_heads, value_heads, dk, dv, dtype):
                            QK[0, 0, :, :dk])
                 T.ppl_copy(K[0, 0, request * tokens:(request + 1) * tokens, kh * dk:(kh + 1) * dk],
                            QK[0, 0, :, dk:])
-                T.ppl_copy(A[0, 0, request * tokens:(request + 1) * tokens, vh:vh + 1], AB[0, 0, :, :1])
-                T.ppl_copy(B[0, 0, request * tokens:(request + 1) * tokens, vh:vh + 1], AB[0, 0, :, 1:])
+                T.ppl_copy(A[0, 0, request * tokens:(request + 1) * tokens, vh:vh + 1],
+                           AB[0, 0, :, :1])
+                T.ppl_copy(B[0, 0, request * tokens:(request + 1) * tokens, vh:vh + 1], AB[0, 0, :,
+                                                                                           1:])
                 expand(QK)
                 expand(AB)
 
@@ -93,6 +96,7 @@ def gdn(batch, tokens, key_heads, value_heads, dk, dv, dtype):
                         T.ppl_copy(total, raw)
                         T.ppl_copy(raw, O[row, :, :, :])
                 T.ppl_copy(state, End[h * dv, 0])
+
     return kernel
 
 
@@ -103,15 +107,14 @@ def run(engine, s, x):
     output = torch.empty_like(v, memory_format=torch.contiguous_format)
     state = torch.empty_like(initial, memory_format=torch.contiguous_format)
     args = (batch, tokens, key_heads, value_heads, dk, dv, common.TYPE_NAMES[q.dtype])
-    engine.launch("gdn", args,
-                  (q.reshape(1, 1, batch * tokens, key_heads * dk),
-                   k.reshape(1, 1, batch * tokens, key_heads * dk), v.reshape(-1, dv, 1, 1),
-                   a.reshape(1, 1, batch * tokens, value_heads),
-                   b.reshape(1, 1, batch * tokens, value_heads),
-                   initial.reshape(-1, dk)),
-                  (output.view(-1, dv, 1, 1), state.view(-1, dk)),
-                  workspace=(((1, dv, tokens, 2 * dk), q.dtype),
-                             ((1, dv, tokens, 2), a.dtype)))
+    engine.launch(
+        "gdn",
+        args, (q.reshape(1, 1, batch * tokens, key_heads * dk),
+               k.reshape(1, 1, batch * tokens, key_heads * dk), v.reshape(
+                   -1, dv, 1, 1), a.reshape(1, 1, batch * tokens, value_heads),
+               b.reshape(1, 1, batch * tokens, value_heads), initial.reshape(-1, dk)),
+        (output.view(-1, dv, 1, 1), state.view(-1, dk)),
+        workspace=(((1, dv, tokens, 2 * dk), q.dtype), ((1, dv, tokens, 2), a.dtype)))
     return {"o": output, "state": state}
 
 

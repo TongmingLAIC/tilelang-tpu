@@ -16,4 +16,5 @@ def row_topk(values, indices, src, k, descending, rows, length):
     w5 = T.alloc_shared((rows, workspace_width(length)), "uint32")
     w6 = T.alloc_shared((rows, workspace_width(length)), "uint32")
     w7 = T.alloc_shared((rows, workspace_width(length)), "uint16")
-    T.ppl_topk(values, indices, src, k, descending, length, workspace=(w0, w1, w2, w3, w4, w5, w6, w7))
+    T.ppl_topk(
+        values, indices, src, k, descending, length, workspace=(w0, w1, w2, w3, w4, w5, w6, w7))

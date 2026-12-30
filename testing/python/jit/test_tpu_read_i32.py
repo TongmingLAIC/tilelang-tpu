@@ -6,9 +6,10 @@ import torch
 
 
 def make_kernel():
+
     @T.prim_func
     def read_metadata_rows(Meta: T.Tensor((2, 3), "int32"), X: T.Tensor((8, 4), "float32"),
-               Y: T.Tensor((6, 4), "float32")):
+                           Y: T.Tensor((6, 4), "float32")):
         with T.Kernel(1, is_cpu=True):
             line = T.alloc_shared((1, 4), "float32")
             for row in T.serial(2):
@@ -20,6 +21,7 @@ def make_kernel():
                     else:
                         T.ppl_copy(X[index % 8, 0], line)
                     T.ppl_copy(line, Y[row * 3 + col, 0])
+
     return read_metadata_rows
 
 
@@ -39,10 +41,10 @@ def test_read_i32_lowering(backend):
 
 
 def metadata_handoff():
+
     @T.prim_func
-    def kernel(source: T.Tensor((8,), "int32"), order: T.Tensor((4,), "int32"),
-               scratch: T.Tensor((4, 1), "int32"), values: T.Tensor((4,), "int32"),
-               result: T.Tensor((4, 1), "int32")):
+    def kernel(source: T.Tensor((8,), "int32"), order: T.Tensor((4,), "int32"), scratch: T.Tensor(
+        (4, 1), "int32"), values: T.Tensor((4,), "int32"), result: T.Tensor((4, 1), "int32")):
         with T.Kernel(1, is_cpu=True):
             for row in T.serial(4):
                 T.ppl_write_i32(scratch, row, 0, 3 - row)
@@ -54,6 +56,7 @@ def metadata_handoff():
                 index = T.ppl_read_i32(result, row, 0, mutable=True)
                 T.ppl_write_i32(result, row, 0, index * 11 - row)
             T.ppl_sync()
+
     return kernel
 
 
@@ -78,7 +81,8 @@ if __name__ == "__main__":
     require_private_cmodel()
     target = f"tpu -mcpu=bm1690e -tpu-programming-model={args.backend}"
     if args.handoff:
-        kernel = tilelang.compile(metadata_handoff(), target=target, out_idx=[3, 4], runtime_mode="cmodel")
+        kernel = tilelang.compile(
+            metadata_handoff(), target=target, out_idx=[3, 4], runtime_mode="cmodel")
         data = torch.tensor([-5, 4, -9, 23, -42, 0, 1024, -1000], dtype=torch.int32)
         order = torch.tensor([3, 1, 0, 2], dtype=torch.int32)
         scratch = torch.empty((4, 1), dtype=torch.int32)

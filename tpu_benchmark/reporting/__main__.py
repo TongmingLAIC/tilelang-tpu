@@ -15,7 +15,6 @@ from ..run import DEVICE_FAMILIES, measurement_scope
 from ..run.device_timing import validate_device_samples
 from . import FAMILY_NAMES
 
-
 SCOPE_NAMES = {"resident": "Resident buffers", "complete": "Full call", "device": "Device"}
 SCOPE_NOTES = {
     "resident": "The host times launch and synchronization with buffers already on the device.",
@@ -104,21 +103,25 @@ def inventory(cases):
     lines = [
         "# BM1690E workload catalog", "",
         "Each case ID identifies a shape, data type, and set of operator parameters. "
-        "Pass the ID to `--case` or a section name to `--family`.",
-        "",
+        "Pass the ID to `--case` or a section name to `--family`.", "",
         "[Run the benchmark](../README.md) · [Device latency](../docs/EVALUATIONS.md) · "
-        "[Workload selection](../docs/DESIGN.md#workload-selection)", "",
-        " · ".join(f"[{FAMILY_NAMES[family]}](#{family})" for family, group in groups.items() if group)
+        "[Workload selection](../docs/DESIGN.md#workload-selection)", "", " · ".join(
+            f"[{FAMILY_NAMES[family]}](#{family})" for family, group in groups.items() if group)
     ]
     for family, group in groups.items():
         if not group:
             continue
-        lines.extend(["", f"## {family}", "", SHAPE_NOTES[family], "",
-                      "| Case ID | Shape and parameters | Data type |", "| --- | --- | --- |"])
+        lines.extend([
+            "", f"## {family}", "", SHAPE_NOTES[family], "",
+            "| Case ID | Shape and parameters | Data type |", "| --- | --- | --- |"
+        ])
         for case in group:
             precision = PRECISION_NAMES.get(case["precision"], case["precision"])
             lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {precision} |")
-    lines.extend(["", "[Workload shapes and sources](workloads.jsonl) · [Input and output definitions](definitions.json)"])
+    lines.extend([
+        "",
+        "[Workload shapes and sources](workloads.jsonl) · [Input and output definitions](definitions.json)"
+    ])
     return "\n".join(lines) + "\n"
 
 
@@ -143,8 +146,9 @@ def attempt_path(directory, case, schedule, seed, backend, cases, mode):
 def read_index(path, runtime, cases, block=None):
     rows = read(path)
     index = {entry_key(row, cases): row for row in rows}
-    if len(index) != len(rows) or any(row["runtime"] != runtime or
-                                      (block is not None and row["block"] != block) for row in rows):
+    if len(index) != len(rows) or any(
+            row["runtime"] != runtime or (block is not None and row["block"] != block)
+            for row in rows):
         raise ValueError(f"duplicate or mislabeled entries in {path}")
     return index
 
@@ -156,8 +160,8 @@ def good(task, directory, identity, runtime, cases):
     mode = "cmodel" if runtime == "cmodel" else f"pcie-{task['block']}"
     location = attempt_path(directory, case, schedule, seed, backend, cases, mode)
     result = read(location / "receipt.json")
-    if (result["status"], result["runtime"], entry_key(result, cases), result["identity_sha256"]) != (
-            "passed", runtime, entry_key(task, cases), identity):
+    if (result["status"], result["runtime"], entry_key(result, cases),
+            result["identity_sha256"]) != ("passed", runtime, entry_key(task, cases), identity):
         raise ValueError(f"receipt identity mismatch for {task}")
     if result["block"] != task["block"]:
         raise ValueError(f"worker receipt has a different block for {task}")
@@ -171,15 +175,16 @@ def good(task, directory, identity, runtime, cases):
         raise ValueError(f"numerical acceptance failed for {task}")
     if runtime == "cmodel" and "sample_us" in result:
         raise ValueError("CModel receipts must be correctness-only")
-    if runtime == "pcie" and (not result["final"]["passed"] or not result["sample_us"] or any(
-            not math.isfinite(t) or t <= 0 for t in result["sample_us"])):
+    if runtime == "pcie" and (not result["final"]["passed"] or not result["sample_us"] or
+                              any(not math.isfinite(t) or t <= 0 for t in result["sample_us"])):
         raise ValueError(f"invalid timed result for {task}")
     if runtime == "pcie" and result["scope"] == "device":
-        validate_device_samples(result.get("device_timing"), result["sample_us"],
-                                artifact["cores"], len(result["sample_us"]))
+        validate_device_samples(
+            result.get("device_timing"), result["sample_us"], artifact["cores"],
+            len(result["sample_us"]))
     if runtime == "pcie" and any(
-            (task.get(phase, {}).get("status"), task.get(phase, {}).get("mem_usage"),
-             task.get(phase, {}).get("tpu_util")) != ("Active", "0MB", "0%")
+        (task.get(phase, {}).get("status"), task.get(phase, {}).get("mem_usage"),
+         task.get(phase, {}).get("tpu_util")) != ("Active", "0MB", "0%")
             for phase in ("health_before", "health_after")):
         raise ValueError(f"missing idle device checks for {task}")
     return result
@@ -210,8 +215,9 @@ def measure(directory, cases, blocks):
         if plan.get("timing", "registered") != timing_profile:
             raise ValueError(f"timing profile differs in block {block}")
         # Plans predate the backend dimension: their tasks are (case, schedule, seed).
-        registered = [tuple(t) + (cases[t[0]]["model"],) if len(t) == 3 else tuple(t)
-                      for t in plan["tasks"]]
+        registered = [
+            tuple(t) + (cases[t[0]]["model"],) if len(t) == 3 else tuple(t) for t in plan["tasks"]
+        ]
         if list(index) != registered[:len(index)]:
             raise ValueError(f"board index differs from its registered order in block {block}")
         last = next(reversed(index.values()), {})
@@ -222,9 +228,13 @@ def measure(directory, cases, blocks):
     if timing_profile == "device":
         selected = {key[0] for key in cmodel}
         for block in blocks:
-            selected.update(task[0] for task in read(directory / f"pcie-plan-{block}.json")["tasks"])
-        cases = {name: case for name, case in cases.items()
-                 if name in selected and case["family"] in DEVICE_FAMILIES}
+            selected.update(
+                task[0] for task in read(directory / f"pcie-plan-{block}.json")["tasks"])
+        cases = {
+            name: case
+            for name, case in cases.items()
+            if name in selected and case["family"] in DEVICE_FAMILIES
+        }
     seeds = definitions()["seeds"]
     rows = []
     paired = []
@@ -236,34 +246,53 @@ def measure(directory, cases, blocks):
         for strategy in case.get("schedules", ["default"]):
             for backend in BACKEND_NAMES:
                 keys = [(case["id"], strategy, seed, backend) for seed in seeds]
-                functional = [good(cmodel.get(key), directory, identity, "cmodel", cases) for key in keys]
+                functional = [
+                    good(cmodel.get(key), directory, identity, "cmodel", cases) for key in keys
+                ]
                 for seed, receipt in zip(seeds, functional, strict=True):
                     if receipt is None:
                         continue
                     hashes = (receipt["input_sha256"], receipt["reference_sha256"])
-                    if receipt["scope"] != scope or fixture_hashes.setdefault(seed, hashes) != hashes:
+                    if receipt["scope"] != scope or fixture_hashes.setdefault(seed,
+                                                                              hashes) != hashes:
                         raise ValueError(f"timing or inputs differ for {case['id']} seed {seed}")
                 series = {}
                 days = set()
-                observation = {"case": case["id"], "family": case["family"], "schedule": strategy,
-                               "shape": case["shape"], "precision": case["precision"],
-                               "scope": scope, "model": backend, "backend": backend,
-                               "registered_model": case["model"], "board_panel": case["board_panel"],
-                               "cmodel_statuses": [cmodel.get(key, {}).get("status", "untested")
-                                                   for key in keys],
-                               "pcie_statuses": {}}
-                nrmse = [output["nrmse"] for receipt in functional if receipt
-                         for output in receipt["initial"]["outputs"].values() if output.get("nrmse") is not None]
+                observation = {
+                    "case": case["id"],
+                    "family": case["family"],
+                    "schedule": strategy,
+                    "shape": case["shape"],
+                    "precision": case["precision"],
+                    "scope": scope,
+                    "model": backend,
+                    "backend": backend,
+                    "registered_model": case["model"],
+                    "board_panel": case["board_panel"],
+                    "cmodel_statuses": [
+                        cmodel.get(key, {}).get("status", "untested") for key in keys
+                    ],
+                    "pcie_statuses": {}
+                }
+                nrmse = [
+                    output["nrmse"] for receipt in functional if receipt
+                    for output in receipt["initial"]["outputs"].values()
+                    if output.get("nrmse") is not None
+                ]
                 if nrmse:
                     observation["cmodel_max_nrmse"] = max(nrmse)
                 for block, items in board.items():
                     observation["pcie_statuses"][str(block)] = [
-                        items[key]["status"] if key in items else pending[block].get(key, "untested")
-                        for key in keys]
-                    if any(items.get(key, {}).get("error") == "PCIe worker timed out or left a live descendant"
-                           for key in keys):
+                        items[key]["status"] if key in items else pending[block].get(
+                            key, "untested") for key in keys
+                    ]
+                    if any(
+                            items.get(key, {}).get("error") ==
+                            "PCIe worker timed out or left a live descendant" for key in keys):
                         observation["pcie_worker_timeout_or_cleanup_failure"] = True
-                    timed = [good(items.get(key), directory, identity, "pcie", cases) for key in keys]
+                    timed = [
+                        good(items.get(key), directory, identity, "pcie", cases) for key in keys
+                    ]
                     if not all(timed):
                         continue
                     for gate, receipt in zip(functional, timed, strict=True):
@@ -271,29 +300,44 @@ def measure(directory, cases, blocks):
                                                for field in ("input_sha256", "reference_sha256")):
                             raise ValueError(f"board run lost the matching CModel gate for {keys}")
                         if receipt["scope"] != scope:
-                            raise ValueError("the runtime boundary or backend differs from the attempt")
+                            raise ValueError(
+                                "the runtime boundary or backend differs from the attempt")
                         if (len(receipt["sample_us"]), receipt["warmups"]) != (
-                                sampling[block][f"{sampling_scope}_repeats"], sampling[block][f"{sampling_scope}_warmups"]):
-                            raise ValueError(f"sample counts differ from the registered plan in block {block}")
+                                sampling[block][f"{sampling_scope}_repeats"],
+                                sampling[block][f"{sampling_scope}_warmups"]):
+                            raise ValueError(
+                                f"sample counts differ from the registered plan in block {block}")
                         if receipt.get("artifact"):
-                            if gate["artifact"]["validated_sources"] != receipt["artifact"]["validated_sources"]:
+                            if gate["artifact"]["validated_sources"] != receipt["artifact"][
+                                    "validated_sources"]:
                                 raise ValueError("native source identity changed")
                         elif gate["sources"] != receipt["sources"]:
                             raise ValueError("staged source identity changed")
                     series[block] = [item["sample_us"] for item in timed]
-                    days.update(datetime.fromisoformat(items[key]["started_utc"]).astimezone(
-                        ZoneInfo("Asia/Shanghai")).date().isoformat() for key in keys
+                    days.update(
+                        datetime.fromisoformat(items[key]["started_utc"]).astimezone(
+                            ZoneInfo("Asia/Shanghai")).date().isoformat()
+                        for key in keys
                         if "started_utc" in items[key])
                 if series:
-                    mids = {block: [median(sample) for sample in inputs]
-                            for block, inputs in series.items()}
-                    observations = [time for per_seed in series.values()
-                                    for sample in per_seed for time in sample]
+                    mids = {
+                        block: [median(sample) for sample in inputs]
+                        for block, inputs in series.items()
+                    }
+                    observations = [
+                        time for per_seed in series.values() for sample in per_seed
+                        for time in sample
+                    ]
                     timing = median(median(m) for m in mids.values())
                     observation.update(
-                        blocks=len(mids), sample_count=len(observations), median_us=timing,
-                        p10_us=quantile(observations, 0.10), p90_us=quantile(observations, 0.90),
-                        block_medians_us={b: median(values) for b, values in mids.items()},
+                        blocks=len(mids),
+                        sample_count=len(observations),
+                        median_us=timing,
+                        p10_us=quantile(observations, 0.10),
+                        p90_us=quantile(observations, 0.90),
+                        block_medians_us={
+                            b: median(values) for b, values in mids.items()
+                        },
                         board_dates=sorted(days))
                     if case["family"] == "gemm":
                         s = case["shape"]
@@ -301,73 +345,120 @@ def measure(directory, cases, blocks):
                     if case["family"] == "row_gather":
                         s = case["shape"]
                         itemsize = 4 if case["precision"] == "fp32" else 2
-                        observation["selected_output_gb_s"] = s["M"] * s["D"] * itemsize / timing / 1000
+                        observation[
+                            "selected_output_gb_s"] = s["M"] * s["D"] * itemsize / timing / 1000
                     per_backend.setdefault(backend, {})[strategy] = mids
                 rows.append(observation)
         for backend, strategies in per_backend.items():
             if "default" in strategies and "wide_k" in strategies:
                 c, w = strategies["default"], strategies["wide_k"]
-                ratios = {b: [t0 / t1 for t0, t1 in zip(c[b], w[b], strict=True)]
-                          for b in c.keys() & w.keys()}
+                ratios = {
+                    b: [t0 / t1 for t0, t1 in zip(c[b], w[b], strict=True)]
+                    for b in c.keys() & w.keys()
+                }
                 if ratios:
                     centers = [median(values) for values in ratios.values()]
-                    paired.append({"case": case["id"], "backend": backend, "blocks": len(ratios),
-                                   "seed_speedups": ratios,
-                                   "matched_median_us": {"default": median(median(c[b]) for b in ratios),
-                                                         "wide_k": median(median(w[b]) for b in ratios)},
-                                   "speedup": median(centers),
-                                   "observed_range": [min(centers), max(centers)]})
+                    paired.append({
+                        "case": case["id"],
+                        "backend": backend,
+                        "blocks": len(ratios),
+                        "seed_speedups": ratios,
+                        "matched_median_us": {
+                            "default": median(median(c[b]) for b in ratios),
+                            "wide_k": median(median(w[b]) for b in ratios)
+                        },
+                        "speedup": median(centers),
+                        "observed_range": [min(centers), max(centers)]
+                    })
     # paired_gemm keeps its published shape for the registered backend; the per-backend
     # map also covers a second backend measured against the same inputs.
     paired_by_backend = {}
     for entry in paired:
         paired_by_backend.setdefault(entry["backend"], []).append(entry)
-    paired = [{key: value for key, value in entry.items() if key != "backend"}
-              for entry in paired if entry["backend"] == cases[entry["case"]]["model"]]
+    paired = [{
+        key: value for key, value in entry.items() if key != "backend"
+    } for entry in paired if entry["backend"] == cases[entry["case"]]["model"]]
     primary = [row for row in rows if row["schedule"] == "default"]
     measured = [row for row in primary if "median_us" in row]
     measured_panel = [row for row in measured if row["board_panel"]]
     attempts = [row for index in board.values() for row in index.values()]
-    health = [row[key] for row in attempts if row["status"] == "passed"
-              for key in ("health_before", "health_after") if key in row]
+    health = [
+        row[key] for row in attempts if row["status"] == "passed"
+        for key in ("health_before", "health_after") if key in row
+    ]
     coverage = {
-        "registered": len(cases),
-        "cmodel_cases_passed": sum(all(s == "passed" for s in row["cmodel_statuses"])
-                                   for row in primary if row["backend"] == row["registered_model"]),
-        "board_panel": sum(case["board_panel"] for case in cases.values()),
-        "board_cases_measured": len({row["case"] for row in measured_panel}),
-        "board_families_measured": len({row["family"] for row in measured_panel}),
-        "board_scopes": dict(Counter(row["scope"] for row in measured_panel
-                                     if row["backend"] == row["registered_model"])),
+        "registered":
+            len(cases),
+        "cmodel_cases_passed":
+            sum(
+                all(s == "passed"
+                    for s in row["cmodel_statuses"])
+                for row in primary
+                if row["backend"] == row["registered_model"]),
+        "board_panel":
+            sum(case["board_panel"] for case in cases.values()),
+        "board_cases_measured":
+            len({row["case"] for row in measured_panel}),
+        "board_families_measured":
+            len({row["family"] for row in measured_panel}),
+        "board_scopes":
+            dict(
+                Counter(row["scope"]
+                        for row in measured_panel
+                        if row["backend"] == row["registered_model"])),
         "additional_board_cases_measured":
             len({row["case"] for row in measured} - {row["case"] for row in measured_panel}),
-        "board_cases_measured_total": len({row["case"] for row in measured}),
-        "board_scopes_total": dict(Counter(row["scope"] for row in measured
-                                           if row["backend"] == row["registered_model"])),
-        "board_dates": sorted({day for row in rows for day in row.get("board_dates", [])}),
-        "valid_board_timing_samples": sum(row.get("sample_count", 0) for row in rows),
-        "invalidated_infrastructure_events": sum(row["status"] == "infrastructure_error"
-                                                 for row in attempts),
-        "monitored_pcie_links": sorted({f"{row['pcie_link_speed'].capitalize()} {row['pcie_link_width']}"
-                                        for row in health if "pcie_link_speed" in row and "pcie_link_width" in row}),
-        "monitored_clocks_mhz": sorted({int(row["tpu_clk"].removesuffix("M")) for row in health}),
-        "monitored_temperatures_c": sorted({int(row["chip_temp"].removesuffix("C")) for row in health}),
+        "board_cases_measured_total":
+            len({row["case"] for row in measured}),
+        "board_scopes_total":
+            dict(
+                Counter(
+                    row["scope"] for row in measured if row["backend"] == row["registered_model"])),
+        "board_dates":
+            sorted({day for row in rows for day in row.get("board_dates", [])}),
+        "valid_board_timing_samples":
+            sum(row.get("sample_count", 0) for row in rows),
+        "invalidated_infrastructure_events":
+            sum(row["status"] == "infrastructure_error" for row in attempts),
+        "monitored_pcie_links":
+            sorted({
+                f"{row['pcie_link_speed'].capitalize()} {row['pcie_link_width']}" for row in health
+                if "pcie_link_speed" in row and "pcie_link_width" in row
+            }),
+        "monitored_clocks_mhz":
+            sorted({int(row["tpu_clk"].removesuffix("M")) for row in health}),
+        "monitored_temperatures_c":
+            sorted({int(row["chip_temp"].removesuffix("C")) for row in health}),
     }
-    backends = {backend: sorted({row["case"] for row in measured if row["backend"] == backend})
-                for backend in sorted({row["backend"] for row in rows})}
+    backends = {
+        backend: sorted({row["case"] for row in measured if row["backend"] == backend})
+        for backend in sorted({row["backend"] for row in rows})
+    }
     sample_counts = {}
     for scope in (("resident",) if timing_profile == "device" else ("resident", "complete")):
-        counts = {(plan[f"{scope}_warmups"], plan[f"{scope}_repeats"]) for plan in sampling.values()}
+        counts = {
+            (plan[f"{scope}_warmups"], plan[f"{scope}_repeats"]) for plan in sampling.values()
+        }
         if len(counts) == 1:
             warmups, repeats = counts.pop()
-            sample_counts["device" if timing_profile == "device" and scope == "resident" else scope] = {
-                "warmups": warmups, "repeats": repeats}
-    return {"identity_sha256": identity, "sdk": Path(provenance["identity"]["sdk"]).name,
-            "pcie_blocks": blocks, "coverage": coverage,
-            "sampling": sample_counts,
-            "backend_cases": {k: len(v) for k, v in backends.items()},
-            "rows": rows, "paired_gemm": paired,
-            "paired_gemm_by_backend": paired_by_backend}
+            sample_counts["device" if timing_profile == "device" and scope ==
+                          "resident" else scope] = {
+                              "warmups": warmups,
+                              "repeats": repeats
+                          }
+    return {
+        "identity_sha256": identity,
+        "sdk": Path(provenance["identity"]["sdk"]).name,
+        "pcie_blocks": blocks,
+        "coverage": coverage,
+        "sampling": sample_counts,
+        "backend_cases": {
+            k: len(v) for k, v in backends.items()
+        },
+        "rows": rows,
+        "paired_gemm": paired,
+        "paired_gemm_by_backend": paired_by_backend
+    }
 
 
 def _status(row):
@@ -377,7 +468,8 @@ def _status(row):
     notes = []
     completed = max((group.count("passed") for group in history), default=0)
     if completed:
-        notes.append(f"Only {completed} of {len(row['cmodel_statuses'])} seeds completed in one batch")
+        notes.append(
+            f"Only {completed} of {len(row['cmodel_statuses'])} seeds completed in one batch")
     failures = statuses - {"passed", "untested", "pending", "batch_stopped"}
     for status in sorted(failures):
         if status == "infrastructure_error" and row.get("pcie_worker_timeout_or_cleanup_failure"):
@@ -416,8 +508,8 @@ def render(result, *, output_dir=None):
         backends[row["backend"]] = row
     lines = [
         "# BM1690E operator latency", "",
-        "Each row compares TPU-Kernel and RV Tensor (RV) on the same workload and schedule.",
-        "", f"[Workload catalog]({catalog}) · [Timing methodology]({design}#timing-methods)"
+        "Each row compares TPU-Kernel and RV Tensor (RV) on the same workload and schedule.", "",
+        f"[Workload catalog]({catalog}) · [Timing methodology]({design}#timing-methods)"
     ]
     if coverage["board_dates"]:
         sdk = result["sdk"].removeprefix("ppl_v")
@@ -429,18 +521,28 @@ def render(result, *, output_dir=None):
     unit, divisor = ("µs", 1) if scopes == {"device"} else ("ms", 1000)
     for scope in sorted(scopes):
         lines.extend(["", SCOPE_NOTES[scope]])
-    if any(not _paired_blocks(backends) for group in groups.values() for backends in group.values()):
-        lines.extend(["", "Some cases lack a pair of measurements from the same batch. See the table for details."])
+    if any(not _paired_blocks(backends)
+           for group in groups.values()
+           for backends in group.values()):
+        lines.extend([
+            "",
+            "Some cases lack a pair of measurements from the same batch. See the table for details."
+        ])
     mixed = len(scopes) > 1
     scope_head = " Timing scope |" if mixed else ""
     scope_rule = " --- |" if mixed else ""
     for family, group in groups.items():
-        lines.extend(["", f"## {FAMILY_NAMES[family]}", "",
-                      f"[Shapes and data types]({catalog}#{family})"])
+        lines.extend(
+            ["", f"## {FAMILY_NAMES[family]}", "", f"[Shapes and data types]({catalog}#{family})"])
         if any(schedule == "wide_k" for _, schedule in group):
-            lines.extend(["", "For cases with two schedules, the default K tile spans 128 elements. The alternate tile spans 256."])
-        lines.extend(["", f"| Case ID |{scope_head} TPU-Kernel ({unit}) | RV ({unit}) |",
-                      f"| --- |{scope_rule} ---: | ---: |"])
+            lines.extend([
+                "",
+                "For cases with two schedules, the default K tile spans 128 elements. The alternate tile spans 256."
+            ])
+        lines.extend([
+            "", f"| Case ID |{scope_head} TPU-Kernel ({unit}) | RV ({unit}) |",
+            f"| --- |{scope_rule} ---: | ---: |"
+        ])
         for (case, schedule), backends in group.items():
             label = f"`{case}`"
             if schedule != "default":
@@ -465,20 +567,27 @@ def render(result, *, output_dir=None):
 
 def board_blocks(directory):
     # A block has a plan before the first worker writes an index entry.
-    return sorted({int(path.stem.rsplit("-", 1)[1])
-                   for pattern in ("pcie-plan-*.json", "pcie-index-*.json")
-                   for path in directory.glob(pattern)})
+    return sorted({
+        int(path.stem.rsplit("-", 1)[1])
+        for pattern in ("pcie-plan-*.json", "pcie-index-*.json")
+        for path in directory.glob(pattern)
+    })
 
 
 def main():
     parser = argparse.ArgumentParser(prog="python -m tpu_benchmark.reporting", description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path, help="run directory passed to --out")
-    parser.add_argument("--blocks", nargs="*", type=int, help="select PCIe batch IDs (default: all batches)")
+    parser.add_argument(
+        "--blocks", nargs="*", type=int, help="select PCIe batch IDs (default: all batches)")
     format_group = parser.add_mutually_exclusive_group()
-    format_group.add_argument("--markdown", type=Path, metavar="FILE",
-                              help="save a Markdown report with links relative to FILE")
+    format_group.add_argument(
+        "--markdown",
+        type=Path,
+        metavar="FILE",
+        help="save a Markdown report with links relative to FILE")
     format_group.add_argument("--json", action="store_true", help="print results as JSON")
-    format_group.add_argument("--catalog", action="store_true", help="print the workload catalog as Markdown")
+    format_group.add_argument(
+        "--catalog", action="store_true", help="print the workload catalog as Markdown")
     format_group.add_argument("--paired", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     cases = workloads()
