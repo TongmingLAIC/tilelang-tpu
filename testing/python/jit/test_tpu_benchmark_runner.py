@@ -3,6 +3,8 @@
 import fcntl
 from hashlib import sha256
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,9 +12,10 @@ from types import SimpleNamespace
 import pytest
 
 from benchmark.tpu_ops.build import command
+from benchmark.tpu_ops.workloads import configs, default_cases
 from tpu_benchmark import run
-from tpu_benchmark.catalog import workloads
-from tpu_benchmark.reporting.__main__ import board_blocks, measure, render
+from tpu_benchmark.catalog import CATALOG, workloads
+from tpu_benchmark.reporting.__main__ import board_blocks, inventory, measure, render
 from tpu_benchmark.run.device_timing import validate_device_samples
 
 
@@ -131,7 +134,8 @@ def test_report_shows_the_reason_for_each_missing_backend(tmp_path):
     ])
     report = render(measure(tmp_path, cases, [1]))
 
-    assert f"| `{name}` | 缺测（上板任务超时或进程未退出） | 缺测（该批因板卡或运行环境异常停止） |" in report
+    assert (f"| `{name}` | PCIe worker timed out or failed to exit | "
+            "Batch stopped after a device or runtime error |") in report
 
 
 def test_report_requires_a_shared_batch_to_count_a_backend_pair():
@@ -146,6 +150,50 @@ def test_report_requires_a_shared_batch_to_count_a_backend_pair():
 
     report = render(result)
 
-    assert "尚未在同一批次测完两种后端的配置" in report
-    assert f"| `{name}` | 1.000（不同批次） | 1.000（不同批次） |" in report
-    assert f"| `{name}`（K 分块 256） | 1.000（不同批次） | 1.000（不同批次） |" in report
+    assert "Some cases lack a pair of measurements from the same batch" in report
+    assert f"| `{name}` | 1.000 (different batches) | 1.000 (different batches) |" in report
+    assert f"| `{name}` (K tile = 256) | 1.000 (different batches) | 1.000 (different batches) |" in report
+
+
+def test_catalog_matches_registered_workloads():
+    assert (CATALOG / "README.md").read_text(encoding="utf-8") == inventory(workloads())
+
+
+def test_device_report_uses_microseconds_and_only_shared_batches():
+    name = "gather_m128_d128_ordered"
+    rows = [
+        dict(case=name, family="row_gather", schedule="default", backend=backend,
+             scope="device", block_medians_us={1: latency, extra: 9999})
+        for backend, latency, extra in (("tpukernel", 12.5, 2), ("rv", 15.25, 3))
+    ]
+    report = render(dict(rows=rows, coverage={"board_dates": []}))
+
+    assert "| Case ID | TPU-Kernel (µs) | RV (µs) |" in report
+    assert f"| `{name}` | 12.500 | 15.250 |" in report
+    assert "different batches" not in report
+
+
+def test_comparison_runner_skips_missing_optional_registry(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tpu_benchmark.registry", None)
+    case = default_cases()[0]
+    assert configs(case, "tilelang-optimized", "rv") == []
+    assert configs(case, "tilelang", "rv")
+
+
+def test_list_does_not_require_an_sdk(tmp_path):
+    env = {**os.environ, "BM1690E_PYTHON": sys.executable}
+    env.pop("PPL_PROJECT_ROOT", None)
+    name = "gather_m128_d128_ordered"
+    result = subprocess.run([CATALOG.parent / "env.sh", "list", "--backend", "both",
+                             "--timing", "device", "--case", name],
+                            check=True, cwd=tmp_path, env=env, text=True, capture_output=True)
+    cases = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [(case["id"], case["model"], case["scope"]) for case in cases] == [
+        (name, backend, "device") for backend in run.BACKENDS
+    ]
+
+
+def test_saved_report_links_to_catalog_and_design(tmp_path):
+    report = render(dict(rows=[], coverage={"board_dates": []}), output_dir=tmp_path)
+    for path in (CATALOG / "README.md", CATALOG.parent / "docs/DESIGN.md"):
+        assert os.path.relpath(path, tmp_path) in report

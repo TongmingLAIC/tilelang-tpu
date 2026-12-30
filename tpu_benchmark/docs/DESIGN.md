@@ -1,64 +1,209 @@
-# BM1690E 基准设计
+# BM1690E benchmark design
 
-基准比较同一组输入在 TileLang-TPU 的 TPU-Kernel 和 RV 后端上的运行时间。两个后端各自生成设备程序，并用相同的参考输出检查正确性。评测表列出每组输入在板卡上的设备时延。[编译入口](../operators/common.py) · [评测结果](EVALUATIONS.md)
+The suite runs the same inputs on TPU-Kernel and RV Tensor (RV). Each backend
+compiles its own device program through the [shared engine](../operators/common.py).
+Both programs must match the same PyTorch CPU reference before the runner
+accepts a latency measurement.
 
-## 算子与测量范围
+[Run the suite](../README.md) · [Workload catalog](../catalog/README.md) ·
+[Published results](EVALUATIONS.md)
 
-| 算子                    | 配置选择                                                                                                                                                                                                                                                                                | 一次调用包含的计算                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 矩阵乘法（GEMM）        | 固定权重形状改变输入行数，另选长累加维度及分块尾部。相同矩阵尺寸下还比较了两种累加分块。[Roofline 模型](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.html)                                                                                                                                       | 设备直接从原矩阵加载 M、N、K 分块，按尾块实际大小计算，将各输出块写到最终矩阵。                                                                                                                                                                                                                                                                                                                                                                   |
-| RMSNorm 与残差相加      | 固定行宽改变行数，并用不能整齐分块的行宽检查归约。残差相加配置与 RMSNorm 共用一组公开尺寸。[RMSNorm](https://arxiv.org/abs/1910.07467) · [FlashInfer 参考](https://github.com/flashinfer-ai/flashinfer/blob/74fb3fb8a64cd36b8f4452a5ef1a7f865eef013e/flashinfer/trace/templates/norm.py) | 一个设备 kernel 沿每行以 FP32 计算平方和、均方根倒数及加权输出，尾块仅访问有效列。带残差时在设备以 FP32 相加，返回缩放输出和按输入精度写回的残差。                                                                                                                                                                                                                                                                                                                       |
-| SwiGLU 前馈网络         | 固定模型宽度比较不同 token 数，另选 Qwen3-8B 的前馈层宽度。[GLU Variants](https://arxiv.org/abs/2002.05202) · [Qwen3-8B 配置](https://huggingface.co/Qwen/Qwen3-8B/blob/b968826d9c46dd6066d109eabc6255188de91218/config.json)                                                            | 每个 token 分块在同一个设备 kernel 内完成门投影、上投影、SwiGLU 和下投影，中间激活保存在局部存储。                                                                                                                                                                                                                                                                                                                                                                              |
-| GQA 预填充              | 固定查询头数比较不同的键值头数，同时覆盖整个序列和已有长前缀时的注意力。[GQA](https://aclanthology.org/2023.emnlp-main.298/) · [PyTorch 注意力](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)                                    | 设备按查询头选择对应的键值头，分块计算缩放点积、softmax 和加权结果。因果配置根据已有前缀和查询位置在设备上生成掩码。[实现](../operators/gqa_prefill.py)                                                                                                                                                                                                                                                                                                                                                     |
-| 分页缓存 GQA 解码       | 固定缓存长度和头配置，对比页大小及缓存页的排列顺序。不同请求也可以有不同的缓存长度。[PagedAttention](https://arxiv.org/abs/2309.06180)                                                                                                                                                   | 设备按每个请求的实际长度查页表，读取对应键值头的有效缓存行。每读入一块就更新 softmax 的最大值和分母，并按新分母合并此前和当前块的加权输出。[实现](../operators/paged_device.py)                                                                                                                                                                                                                                                                                                                                                                 |
-| 按索引取行              | 固定表大小和行宽，对比顺序访问、随机访问和反复读取少数行。                                                                                                                                                                                                                              | 设备按索引取行，主机检查索引范围。[实现](../operators/gather.py)                                                                                                                                                                                                                                                                                                                                                    |
-| GDN 状态递推            | 改变请求数、序列长度和状态宽度，检查初始状态和返回状态能否衔接。[Gated Delta Networks §3](https://arxiv.org/html/2412.06464v3#S3)                                                                                                                                                       | 设备将每个值头映射到对应的查询头和键头，在片上以 FP32 逐 token 衰减、更新状态，并按 V 的数据类型写回输出，同时返回最终 FP32 状态供续算。[实现](../operators/gdn.py)                                                                                                                                                                                                                                                                                                                                                                |
-| 混合专家（MoE）         | 固定 token 数及专家数，对比分散和集中路由。另选 256 个专家中取 8 个的配置。[稀疏 MoE](https://arxiv.org/abs/1701.06538) · [Qwen3.6 配置](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/345d467b117d1fd5eda9b879a5988de9ae5f47a7/config.json)                                           | 设备对每个 token 的路由分数取 Top-K，在选中的专家间计算 softmax 权重，按专家重排 token，执行 SwiGLU 前馈网络，再按权重合并各专家的输出。[实现](../operators/moe.py)                                                                                                                                                                                                                                                                                                                                               |
-| W4A16 量化矩阵乘法      | 固定矩阵形状比较量化组宽，并用奇数累加长度检查最后半个字节。[AWQ](https://arxiv.org/abs/2306.00978)                                                                                                                                                                                      | 设备读取原始 UINT8 权重字节和零点、FP16 缩放系数，组合量化参数、拆包、反量化并完成乘加。TPU-Kernel 用单独的加法合并各组的结果，RV 在矩阵乘法中累加。[实现](../operators/w4a16.py)                                                                                                                                                                                                                                                                                               |
-| 二维卷积（Conv2D）      | 公开卷积尺寸覆盖不同的滑窗和步长，另选分组和通道尾部配置。[DeepBench 卷积表](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/conv_problems.h)                                                                                     | 设备在全局工作区填充输入边界、整理跨步访问和卷积核权重，各组从工作区读取有效窗口，在局部存储中累加并直接写回 NCHW 输出。                                                                                                                                                                                                                                                                                                                                                                         |
-| MLA 解码                | 固定压缩缓存和位置分量的宽度，改变缓存长度并覆盖最后一页未填满的情况。[DeepSeek-V2 §2.1](https://arxiv.org/html/2405.04434v5#S2.SS1)                                                                                                                                                    | 设备从分页缓存读取压缩表示和位置分量，将两部分点积相加并缩放，在有效行上计算 softmax，以压缩表示加权求和。[实现](../operators/paged_device.py)                                                                                                                                                                                                                                                                                                                                                             |
-| 压缩缓存稀疏解码（CSA） | 固定缓存尺寸、选取行数和局部窗口大小，对比全量查找、在给定候选中查找和直接复用行号。[DeepSeek-V4.1-Flash §2.3](https://arxiv.org/html/2609.19969v1#S2.SS3)                                                                                                                              | 设备从全表或给定候选中按索引分数选行，也可直接复用给定行号。选中行与局部窗口共同参与注意力计算。每个头另有一个只计入 softmax 分母的分数。[DeepSeek 索引实现](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/4dd75a8b448d95ae8e284d5c5a1e4b8808bd583b/inference/model.py) · [DeepSeek 注意力实现](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/4dd75a8b448d95ae8e284d5c5a1e4b8808bd583b/inference/kernel.py) |
-| 分块稀疏注意力（MSA）   | 固定序列长度和选块数，对比每块 64 或 128 个 token 时的候选块数及注意力范围。另测最后一块仅部分可见的情况。[MiniMax Sparse Attention §3](https://arxiv.org/html/2606.13392v2#S3)                                                                                                         | 设备保留查询所在块，其余可见块按块内最高索引分数选取。按升序输出块号，以 −1 填充空位。注意力只读取当前块的有效前缀和选中的历史块。[MiniMax 选块测试](https://github.com/MiniMax-AI/MSA/blob/80434d7f67877c6570ca19cac444b84bc9855dac/tests/smoke/test_sparse_topk_forced.py)                                                                                                                                                  |
-| mHC 残差混合            | 固定 4 条残差流，在宽度 5120 下改变 token 数，另以宽度 5121 检查尾块。计时前对合成分数应用 DeepSeek 的系数变换和 Sinkhorn 归一化。[DeepSeek 系数生成](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/4dd75a8b448d95ae8e284d5c5a1e4b8808bd583b/inference/kernel.py)                                           | 从给定系数计算预混合与残差更新。残差矩阵按源流、目标流索引，计算与 DeepSeek 的 PyTorch 实现一致。[DeepSeek PyTorch 参考](https://github.com/deepseek-ai/TileKernels/blob/c1cf914a82e6901c679445f872051ce44ac2cc63/tile_kernels/torch/mhc.py)                                                                                                                                                                        |
+## Workload selection
 
-需要按分数选取时，CSA 和 MSA 的两个后端都在设备上执行 Top-K。同分优先选编号较小的行或块，返回的编号按升序排列。CSA 在给定候选中查找时先按行号排序，复用模式则直接使用输入中已严格递增的行号。MSA 在所有可见块均能保留时直接输出块号，并按每个查询的因果边界读取键和值。[CSA 实现](../operators/csa.py) · [MSA 实现](../operators/msa.py) · [Top-K 接口](../../tilelang/language/customize.py)
+The [manifest](../catalog/workloads.jsonl) records each case's dimensions,
+precision, and origin. Shapes from [FlashInfer-Bench, §3.2](https://arxiv.org/html/2601.00227v1#S3.SS2) cover matrix
+sizes, sequence lengths, and head counts seen in inference traces.
+[DeepBench](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/conv_problems.h) provides convolution shapes. The suite generates the tensor
+values locally from fixed seeds.
 
-## 输入尺寸怎么确定
+Controlled cases vary one parameter at a time. For example, a GEMM sweep
+keeps the weight matrix fixed and changes the number of input rows. Other
+cases exercise partial tiles, partially filled cache pages, repeated indices,
+and odd numbers of packed weights. The [definitions](../catalog/definitions.json)
+specify the tensor layouts, supported precisions, and source revisions.
 
-FlashInfer-Bench 提供真实推理请求中出现的矩阵尺寸、序列长度和头数，DeepBench 提供公开的卷积尺寸。我们根据这些参考文献选择输入形状，具体张量由测试程序生成。[FlashInfer-Bench §3.2](https://arxiv.org/html/2601.00227v1#S3.SS2) · [DeepBench 卷积表](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/conv_problems.h)
+## What each operator measures
 
-自行设计的配置用于对照和边界检查。例如，固定矩阵乘法的权重形状，从单行输入扩展到多行，可以观察每次调用处理更多输入带来的变化。分块后有余数的尺寸、未填满的缓存页和重复索引，用于检查尾部和索引处理。每组配置的尺寸和出处都保存在输入清单中。[输入配置](../catalog/README.md) · [输入清单](../catalog/workloads.jsonl)
+### Dense and quantized operators
 
-## 怎么核对结果
+- **[Matrix multiplication](../operators/gemm.py)** varies the row count,
+  reduction length, and tile boundaries. The kernel loads tiles directly
+  from the input matrices, accumulates in FP32, and writes valid rows and
+  columns to the final output. Four shapes compare two reduction tile sizes.
+  See the [Roofline model](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.html) for the relationship between data movement
+  and arithmetic intensity.
+- **[RMSNorm and residual addition](../operators/norm.py)** sweep row counts
+  at fixed width and include widths with a partial final tile. The kernel
+  computes the sum of squares, reciprocal root mean square, and weighted
+  result in FP32. The fused variant first adds the residual in FP32 and
+  returns both the normalized output and the updated residual in the input
+  precision. Both variants use shapes from the [FlashInfer reference](https://github.com/flashinfer-ai/flashinfer/blob/74fb3fb8a64cd36b8f4452a5ef1a7f865eef013e/flashinfer/trace/templates/norm.py).
+  See [RMSNorm](https://arxiv.org/abs/1910.07467).
+- **[SwiGLU feed-forward network](../operators/ffn.py)** varies token count
+  and includes the intermediate width from [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B/blob/b968826d9c46dd6066d109eabc6255188de91218/config.json). One kernel
+  computes the gate and up projections, [SwiGLU activation](https://arxiv.org/abs/2002.05202), and down
+  projection. Intermediate activations stay in local memory.
+- **[W4A16 matrix multiplication](../operators/w4a16.py)** varies the
+  quantization group size for a fixed matrix shape. An odd reduction length
+  tests the last packed byte. The device reads packed weights, zero points,
+  and FP16 scales, assembles the parameters, unpacks and dequantizes the
+  weights, and computes the product. TPU-Kernel adds the group results
+  explicitly. RV accumulates them in the matrix multiplication. See [AWQ](https://arxiv.org/abs/2306.00978).
+- **[2D convolution](../operators/conv2d.py)** covers different window sizes,
+  strides, groups, and partial channel tiles. The runner allocates two device
+  workspaces before launch. The kernel pads the input, reorders weights,
+  extracts strided windows, accumulates each group in local memory, and writes
+  the NCHW output.
 
-每组配置用固定种子 73 和 2026 各生成一份输入，两种后端共用。CModel 输出与 PyTorch CPU 参考比较。索引和按索引取行的输出要求逐位相同，其余输出按形状、数据类型和数值容差检查。设备计时模式下，每个任务在独立进程中加载一个 kernel。实卡测试核对输入、参考输出和生成源码，与同一配置和后端的 CModel 记录匹配。实卡首轮与末轮输出必须逐字节一致，且符合参考结果。运行器还检查实卡输入未被改写以及任务前后的板卡状态。[PyTorch 参考](../operators/reference.py) · [误差检查](../validation.py) · [运行程序](../run/__init__.py)
+### Attention and indexing
 
-另设边界用例，覆盖缓存页尾、重复和越界索引、GDN 状态续算、只影响 softmax 分母的注意力分数、MSA 的因果边界和选块顺序、mHC 残差矩阵轴顺序及残差归一化的两份输出。复测涉及不同编译 kernel 的用例时，每个 kernel 使用独立进程。[边界用例定义](../check_edges.py)
+- **[Grouped-query attention (GQA) prefill](../operators/gqa_prefill.py)**
+  holds the query head count fixed while varying the number of key/value
+  heads. The kernel maps each query head to its key/value head, computes
+  scaled dot products, applies softmax, and accumulates the weighted values.
+  Causal cases align the queries with the end of the key sequence. The device
+  builds the mask from each query position and the prefix length.
+  See [GQA](https://aclanthology.org/2023.emnlp-main.298/) and [PyTorch scaled dot product attention](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html).
+- **[Paged GQA decode](../operators/paged_device.py)** varies page size,
+  physical page order, and per-request cache length. The kernel reads valid
+  key/value rows through the page table and updates the running maximum,
+  softmax denominator, and weighted output for each tile. See [PagedAttention](https://arxiv.org/abs/2309.06180).
+- **[Multi-head latent attention (MLA) decode](../operators/paged_device.py)**
+  varies cache length at fixed latent and positional widths. The kernel adds
+  and scales the two dot products, applies softmax over valid rows, and
+  computes the weighted sum of the latent vectors. See [DeepSeek-V2, §2.1](https://arxiv.org/html/2405.04434v5#S2.SS1).
+- **[Compressed sparse attention (CSA) decode](../operators/csa.py)** compares
+  a full search, a search over supplied candidates, and reuse of supplied
+  row IDs. Attention combines selected rows and the local window. Each
+  head has an extra score that contributes only to the softmax denominator.
+  See [DeepSeek-V4.1-Flash, §2.3](https://arxiv.org/html/2609.19969v1#S2.SS3), the [indexer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/4dd75a8b448d95ae8e284d5c5a1e4b8808bd583b/inference/model.py), and the
+  [attention kernel](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/4dd75a8b448d95ae8e284d5c5a1e4b8808bd583b/inference/kernel.py).
+- **[MiniMax Sparse Attention (MSA) prefill](../operators/msa.py)** compares
+  blocks of 64 and 128 tokens and tests partially visible blocks. The kernel
+  reserves the query's block, ranks earlier blocks by their maximum indexer
+  score, and pads unused slots with `-1`. It reads only selected history and
+  the visible prefix of the current block. When all visible blocks fit, the
+  kernel skips ranking. See [MSA, §3](https://arxiv.org/html/2606.13392v2#S3) and the [block selection tests](https://github.com/MiniMax-AI/MSA/blob/80434d7f67877c6570ca19cac444b84bc9855dac/tests/smoke/test_sparse_topk_forced.py).
+- **[Row gather](../operators/gather.py)** compares sequential reads, random
+  reads across the table, and repeated reads from the first 64 rows. The
+  host checks bounds before timing. The device uses the supplied indices
+  directly.
 
-## 计时方法
+For both paged operators, the host checks page table and length shapes, data
+types, request lengths, and active page IDs before timing. The device resolves
+the original page table and reads only valid tokens on the last page.
 
-`--timing call` 从主机发起算子调用计到收到输出，包含主机执行的步骤、张量在主机与板卡之间的传输、设备程序的加载和卸载以及板卡计算。常驻缓冲区的主机计时记录 launch 与同步。
+Both sparse attention kernels use [device Top-K](../../tilelang/language/customize.py)
+when selection requires ranking. Ties favor the lower ID. The kernels return
+the selected IDs in ascending order. CSA sorts candidate IDs before scoring
+and expects strictly increasing IDs in reuse mode.
 
-`--timing device` 支持 GEMM、RMSNorm、Add + RMSNorm、SwiGLU FFN、Conv2D、W4A16、按索引取行、mHC、GQA 预填充、分页 GQA 解码、MLA 解码、GDN、MoE、CSA 及 MSA。原始输入和输出在一轮采样中常驻设备。Conv2D 的两个临时工作区由运行器直接在设备上分配，只在设备内部读写。取行在计时前校验每个输入行号的范围，设备直接使用这些行号读表。三种访问模式分别为顺序读行、从全表随机取行、从前 64 行反复取行。[取行实现](../operators/gather.py) · [输入生成](../operators/reference.py)
+### Recurrence, routing, and residual mixing
 
-分页 GQA 和 MLA 在主机端先校验页表与长度的类型、形状、每个请求的有效长度以及活跃页号的范围。kernel 读取原始页表、长度和缓存池，在设备上确定实际访问的页和行，最后一页仅使用有效 token。GQA 预填充的因果范围由设备按查询在键序列末端的位置确定。GDN 在设备上准备各值行共用的查询、键和门控系数，载入初始状态后完成整个序列的递推。上述四类算子的板上时间均从首个设备步骤覆盖到最终输出及内部搬运完成，主机输入校验在计时区间之外。[分页解码](../operators/paged_device.py) · [GQA 预填充](../operators/gqa_prefill.py) · [GDN 递推](../operators/gdn.py)
+- **[Gated Delta Network (GDN)](../operators/gdn.py)** varies batch size,
+  sequence length, and state width. The device maps each value head to its
+  query and key heads and applies decay and state updates in FP32 for every
+  token. It returns the output in the value tensor's precision and the final
+  FP32 state for the next call. See [Gated Delta Networks, §3](https://arxiv.org/html/2412.06464v3#S3).
+- **[Mixture of experts (MoE)](../operators/moe.py)** compares balanced and
+  concentrated routing at fixed token and expert counts. One case selects 8
+  of 256 experts. The device selects experts, applies softmax to the selected
+  scores, groups tokens by expert, computes the SwiGLU projections, and
+  combines the weighted outputs. See [sparse MoE](https://arxiv.org/abs/1701.06538) and the [Qwen3.6
+  configuration](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/345d467b117d1fd5eda9b879a5988de9ae5f47a7/config.json).
+- **[mHC residual mixing](../operators/mhc.py)** uses four residual streams,
+  varies token count at width 5,120, and tests a partial tile at width 5,121.
+  Input preparation applies the [coefficient transform and Sinkhorn
+  normalization](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/4dd75a8b448d95ae8e284d5c5a1e4b8808bd583b/inference/kernel.py) before timing. The [device implementation](https://github.com/TongmingLAIC/tilelang-tpu/commit/1aae578e423bd78f12f27a6f60afd14198393bee)
+  computes the pre-mix and residual update in one launch. It accumulates in
+  FP32 over tiles of up to 512 columns and returns two BF16 outputs. The
+  mixing matrix indexes the source stream before the destination stream,
+  following the [PyTorch reference](https://github.com/deepseek-ai/TileKernels/blob/c1cf914a82e6901c679445f872051ce44ac2cc63/tile_kernels/torch/mhc.py).
 
-mHC 接入了 issue #64 指定的设备实现。一次 kernel 调用读取残差流、更新向量和给定系数，在设备上计算预混合与残差更新，写回两份 BF16 输出。计算沿宽度以最多 512 列为一块，乘加使用 FP32，尾块按实际宽度读写。系数的生成和 Sinkhorn 归一化属于输入准备，发生在计时之前。[设备实现](../operators/mhc.py) · [参考提交](https://github.com/TongmingLAIC/tilelang-tpu/commit/1aae578e423bd78f12f27a6f60afd14198393bee)
+## Correctness checks
 
-本结果页的板上测量先执行一次正确性检查用的调用，再对每份输入预热 5 次，再记录 15 次用时，取中位数以减轻偶发慢调用的影响。两种后端依次测量同一份输入，换第二份输入时交换运行顺序。表中的用时是两份输入各自中位数的平均值，两个后端的对照采用同一批次的结果。[重复测量与中位数](https://google.github.io/benchmark/user_guide.html)
+1. The [fixture generator](../operators/reference.py) creates inputs with
+   seeds 73 and 2026. Both backends use the same tensors for each seed.
+2. The [CModel runner](../run/__init__.py) compares outputs with the CPU
+   reference. Indices and row-gather outputs must match bit for bit. Other
+   outputs must match the expected shape and data type, be finite, and pass
+   the [elementwise and normalized error checks](../validation.py).
+3. For device timing, a separate worker loads one kernel per task. The
+   PCIe runner verifies the build, inputs, reference outputs, and generated
+   sources against the matching CModel records. It checks board health before
+   and after each task.
+4. The [native runner](../run/native.py) checks the first output against the
+   reference before warmup. After sampling, the last output must pass the
+   reference check and match the first output byte for byte. The runner also
+   checks that the inputs are unchanged.
 
-### 板上时间戳
+Additional [edge cases](../check_edges.py) cover partial cache pages, repeated
+and out-of-range indices, GDN state continuity, attention sinks, causal block
+selection, mHC matrix orientation, and both fused RMSNorm outputs.
 
-BM1690E 的设备程序在每个参与核上通过 `rdtime` 读取 RISC-V `time` 计数器。第一次读取位于设备后端初始化之后、首个算子指令之前。第二次读取位于该核完成运算和内部搬运之后。TPU-Kernel 用 `tpu_poll()` 等待完成，RV 用 `rvt_sync_i()` 等待完成。一次调用的时延为 `(所有核最晚结束 tick − 所有核最早开始 tick) / 50`，单位为微秒。模块加载、主机与板卡之间的传输、主机等待和数值校验都在这一对设备时间戳以外。[设备打点](../../benchmark/tpu_ops/device_clock.py) · [时间戳回传](../../benchmark/tpu_ops/device_clock.h)
+## Timing methods
 
-每个核的原始起止 tick 均随结果保存。多核在所有核记录结束 tick 后才开始回传计时数据。报告逐次检查参与核数、区间和跨次调用的单调性，并从原始 tick 重算时延。本次公布的 165 行算子结果均为单核测量。跨核时间戳对齐另用四核取行程序验证。[原始记录检查](../run/device_timing.py)
+| Option | Clock | Measured interval |
+| --- | --- | --- |
+| `--timing device` | Device | From the first operator instruction through completion of all computation and internal transfers. Inputs and outputs stay on the device. |
+| `--timing call` | Host | From submission through receipt of the outputs, including host work, transfers, module loading and unloading, and device execution. |
+| `--timing registered` | Host | The case's registered scope. A `resident` case measures launch and synchronization with resident buffers. A `complete` case measures the full call. |
 
-在 SG2260E 板卡上核对了计数器的频率与跨核对齐。驱动 2.0.0 的 `aks-cdm-tp.dtb` 在 `/cpus/timebase-frequency` 声明 50 MHz。以各核自身的 `CLOCK_MONOTONIC` 时间差独立校准，实测为 49.9990–50.0014 MHz。四核分别写入互不重叠的输出区，两种后端各运行 9 次，每次四个核在同一同步点前后读取的 tick 区间均有交集。直接跨核比较 `CLOCK_MONOTONIC` 会混入各核的时钟起点差，此处仅用同一核上的时间差来核对频率。
+Specify `--timing device` explicitly to reproduce the published measurement
+boundary. With an explicit `--backend`, the default is `call`. Otherwise the
+default is `registered`.
 
-校准程序每核每次 gather 从 1024 行 FP32 表中取 64 行，每行 128 个元素。在同一 kernel 内把取行次数从 1 增至 32，单核时延中位数从 2.40 增至 42.88 微秒（TPU-Kernel），从 3.76 增至 110.32 微秒（RV）。四核各执行 2 次时，整次调用分别为 4.98 和 11.34 微秒。三个对照均核对了取行结果。这些数值用于验证计时，正式算子数据见[实测结果](EVALUATIONS.md)。
+For the [published measurements](EVALUATIONS.md), each task ran one validation
+launch, five warmups, and 15 measured launches. The runner alternates backend
+order between seeds. Each table entry is the mean of the two per-seed
+medians. The reporter pairs backends within a batch. If several batches have
+both results, it reports the median across those shared batches.
+See [repeated measurements and aggregate statistics](https://google.github.io/benchmark/user_guide.html).
 
-## 分块怎么选
+### Device timestamps
 
-基准按形状和精度选用固定分块。FP16 和 BF16 的 GEMM 通常使用最大 `64 × 128 × 128` 的 M、N、K 分块。短维按实际大小处理，短 K 和 FP32 使用较小的块。部分配置另测 K 分块 256。W4A16 沿 K 按量化组读取权重。[GEMM 分块](../operators/gemm.py) · [W4A16 实现](../operators/w4a16.py)
+Each participating core reads the RISC-V `time` counter with `rdtime` after
+backend initialization and before the first operator instruction. The
+second read follows `tpu_poll()` on TPU-Kernel or `rvt_sync_i()` on RV, after
+all computation and internal transfers complete. At 50 MHz, latency in
+microseconds is `(max(end_ticks) - min(start_ticks)) / 50`. This excludes
+module loading, host transfers, host waits, and validation.
 
-基准尚未接入自动搜索。TPU 编译流程暂时关闭了自动软件流水线规划。TileLang 提供候选配置的调优接口，可由后端接入编译、验证和计时流程。[TPU 编译流程](../../tilelang/engine/phase.py) · [调优接口](../../tilelang/autotuner/__init__.py)
+The [instrumentation](../../benchmark/tpu_ops/device_clock.py) records both
+timestamps for each core. The [device code](../../benchmark/tpu_ops/device_clock.h)
+waits for all cores to finish timing before returning the records. The
+[validator](../run/device_timing.py) checks the core count, interval bounds,
+and ordering across launches, then recomputes latency from the raw ticks.
+
+### Clock calibration
+
+The initial SG2260E calibration used driver 2.0.0. Its `aks-cdm-tp.dtb` device
+tree specifies a 50 MHz timebase at `/cpus/timebase-frequency`. Comparing
+elapsed ticks with elapsed `CLOCK_MONOTONIC` time on each core gave
+49.9990–50.0014 MHz. Comparing elapsed times on the same core avoids offsets
+between cores. In nine four-core launches per backend, the four timestamp
+intervals around a common synchronization point overlapped on every launch.
+Each core wrote to a separate output region.
+
+The calibration kernel gathered 64 rows of 128 FP32 elements from a table of
+1,024 rows. The outputs passed validation in all three experiments.
+
+| Cores | Gathers per core per launch | TPU-Kernel median (µs) | RV median (µs) |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 2.40 | 3.76 |
+| 1 | 32 | 42.88 | 110.32 |
+| 4 | 2 | 4.98 | 11.34 |
+
+The [operator measurements](EVALUATIONS.md) use one core. The results page
+records the separate clock check for that run.
+
+## Tiling policy
+
+The suite uses fixed tiles. [GEMM](../operators/gemm.py) normally uses up to
+`64 × 128 × 128` elements along M, N, and K for FP16 and BF16. Short K
+dimensions and FP32 use smaller tiles. The `wide_k` schedule increases the
+K tile to 256. [W4A16](../operators/w4a16.py) reads weights in quantization
+groups along K. The benchmark does not search schedules with the
+[autotuner](../../tilelang/autotuner/__init__.py). The
+[TPU compilation pipeline](../../tilelang/engine/phase.py) currently disables
+automatic software pipeline planning.

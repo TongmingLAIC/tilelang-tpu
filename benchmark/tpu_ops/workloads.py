@@ -94,7 +94,9 @@ def configs(case, implementation, model):
         try:
             from tpu_benchmark.registry import candidate_configs
         except ModuleNotFoundError as error:
-            if error.name == 'tpu_benchmark':
+            # The standalone BM1690E suite does not provide the optional
+            # registry used by the optimized comparison variants.
+            if error.name in ('tpu_benchmark', 'tpu_benchmark.registry'):
                 return []
             raise
         result = candidate_configs(case, model)

@@ -1,9 +1,7 @@
-"""Row gather: copy selected rows out of a table with one indexed launch.
+"""Gather rows from a table in a single device launch.
 
-Inputs are ``table`` (R, D) and ``indices`` (M,); output is ``y`` (M, D). The device
-program takes the whole index vector in a single launch, so this is the one operator
-whose device work is fully described by its index locality. Paged attention reuses it
-to materialise scattered KV pages.
+The host validates the row IDs. The device reads an (R, D) table using
+M supplied indices and returns an (M, D) tensor in the original data type.
 """
 import torch
 import tilelang.language as T

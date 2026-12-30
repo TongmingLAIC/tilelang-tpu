@@ -216,10 +216,23 @@ kernel result.
 - Profiling output is intended for instruction mapping and performance
   diagnosis. A single run should not be treated as a stable benchmark.
 
+## BM1690E Operator Benchmarks
+
+The [benchmark suite](./tpu_benchmark/README.md) compares TPU-Kernel and RV Tensor
+on 161 workloads across 15 operator families. Validate a case against PyTorch
+in CModel, then use the same inputs and generated sources to measure device
+latency on a BM1690E board. Browse the [workload catalog](./tpu_benchmark/catalog/README.md)
+and [published measurements](./tpu_benchmark/docs/EVALUATIONS.md).
+
+List the available GEMM cases with Python 3.10 or later, even without the SDK
+or a TPU board.
+
+```bash
+python3 -m tpu_benchmark.run list --family gemm --backend both --timing device
+```
+
 ## Repository Layout
 
-- [`tpu_benchmark/`](./tpu_benchmark/): registered TPU operator workloads,
-  CModel validation, and BM1690E PCIe measurements
 - [`tilelang/`](./tilelang/): TileLang frontend and TPU-facing Python APIs
 - [`tilelang/engine/`](./tilelang/engine/): target configuration and TPU pass
   pipeline
@@ -229,6 +242,8 @@ kernel result.
 - [`src/transform/`](./src/transform/): TPU-specific compiler transformations
 - [`src/tl_templates/tpu/`](./src/tl_templates/tpu/): generated-code templates
 - [`tpu_demo/`](./tpu_demo/): high-level operator examples
+- [`tpu_benchmark/`](./tpu_benchmark/) contains the BM1690E operator suite,
+  workload catalog, and latency reports
 - [`testing/python/jit/`](./testing/python/jit/): compiler, operator, and runtime
   tests
 
@@ -246,10 +261,9 @@ Run the formatter before submitting changes:
 ./format.sh
 ```
 
-The TPU test runners keep CModel and PCIe execution separate. PCIe cases must be
-run serially through `testing/python/jit/tpu_demo_ops_matrix.py`; the runner
-acquires the device lock, checks the CModel prerequisites, and stops at the
-first device error.
+Run PCIe demos through `testing/python/jit/tpu_demo_ops_matrix.py` and operator
+benchmarks through the [benchmark runner](./tpu_benchmark/README.md#measure-device-latency-over-pcie).
+Both runners require CModel validation and serialize access to the device.
 
 ## Acknowledgements
 

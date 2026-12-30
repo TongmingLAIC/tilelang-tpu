@@ -1,4 +1,4 @@
-"""Baseline TileLang operators for the BM1690E study.
+"""TileLang operators for the BM1690E benchmark suite.
 
 One entry point maps every operator family to the module that implements it. Each
 module owns its TileLang programs, its host orchestration and its input/output

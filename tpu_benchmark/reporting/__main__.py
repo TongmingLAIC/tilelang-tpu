@@ -1,83 +1,91 @@
-"""Recompute per-shape coverage and timing from immutable benchmark receipts."""
+"""Generate the workload catalog or report verified BM1690E benchmark results."""
 import argparse
 from collections import Counter
 from datetime import datetime
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 from statistics import median
 from zoneinfo import ZoneInfo
 
-from ..catalog import definitions, workloads
+from ..catalog import ROOT, definitions, workloads
 from ..run import DEVICE_FAMILIES, measurement_scope
 from ..run.device_timing import validate_device_samples
 from . import FAMILY_NAMES
 
 
-SCOPE_NAMES = {"resident": "常驻缓冲区调用", "complete": "完整调用", "device": "板上设备时延"}
+SCOPE_NAMES = {"resident": "Resident buffers", "complete": "Full call", "device": "Device"}
 SCOPE_NOTES = {
-    "resident": "常驻缓冲区调用由主机计时，输入已在设备内存中。",
-    "complete": "计时从主机发起调用开始，到主机收到输出为止。",
-    "device": "板上时间覆盖参与核中最早的设备阶段开始，到最后一次设备运算和内部搬运完成。",
+    "resident": "The host times launch and synchronization with buffers already on the device.",
+    "complete": "The host times the full call from submission until it receives the outputs.",
+    "device": "Device latency spans the earliest start and the latest completion across cores, "
+              "including computation and internal data transfers.",
 }
 BACKEND_NAMES = {"tpukernel": "TPU-Kernel", "rv": "RV"}
-SCHEDULE_NAMES = {"default": "默认分块", "wide_k": "K 分块 256"}
+SCHEDULE_NAMES = {"default": "default", "wide_k": "K tile = 256"}
 PRECISION_NAMES = {
     "fp16": "FP16",
     "bf16": "BF16",
     "fp32": "FP32",
-    "bf16_state_fp32": "BF16 输入，FP32 状态",
-    "fp16_w4": "FP16 激活，4 位权重",
+    "bf16_state_fp32": "BF16 inputs, FP32 state",
+    "fp16_w4": "FP16 activations, 4-bit weights",
 }
 SHAPE_NOTES = {
-    "gemm": "`M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。",
-    "rmsnorm": "`M` 是行数，`D` 是每行的元素数，`epsilon` 是归一化时防止除零的小常数。",
-    "ffn": "`T` 是 token 数，`D` 是输入宽度，`I` 是中间层宽度。",
-    "gqa_prefill": "预填充时对多个查询位置计算注意力。`Lq` 和 `Lk` 分别是查询和键值的序列长度。"
-                   "`Hq` 和 `Hkv` 是各自的头数，`D` 是每个头的宽度。"
-                   "`mask` 允许查询读取当前位置及更早位置（`causal_suffix`）或整个序列（`full`）。",
-    "paged_decode": "每个请求查询当前位置，键值按页保存。`lengths` 列出各请求缓存的 token 数，`P` 是每页的 token 数，"
-                    "`pool_pages` 是缓存总页数。`Hq` 和 `Hkv` 分别是查询头数和键值头数，"
-                    "`D` 是每个头的宽度。页按顺序放置（`ordered`）或打乱位置（`scrambled`）。",
-    "gdn": "`B` 是请求数，`T` 是每个请求的 token 数。"
-           "`Hk` 和 `Hv` 分别是键头数和值头数，`Dk` 和 `Dv` 是对应的头宽度。",
-    "moe": "`T` 是 token 数，`D` 和 `I` 是输入和中间层宽度。"
-           "`E` 是专家总数，`K` 是每个 token 选择的专家数。"
-           "各 token 分散到多个专家（`balanced`），或集中到少数专家（`hot`）。",
-    "w4a16": "`M` 是输入行数，`N` 是输出列数，`K` 是每个输出元素累加的长度。"
-             "沿 `K` 维每 `G` 个权重共用一组量化参数。",
-    "conv2d": "`B` 是图像数，`Ci` 和 `Co` 是输入和输出通道数。"
-              "`H`、`W` 是输入高宽，`R`、`S` 是卷积核高宽。"
-              "`stride`、`pad` 和 `groups` 分别表示步长、填充和分组数。",
-    "mla_decode": "`H` 是查询头数，`R` 和 `Dr` 分别是压缩分量和位置分量的宽度。"
-                  "`P` 是每页容纳的 token 数，`lengths` 列出各请求的缓存长度，"
-                  "`pool_pages` 是缓存总页数。`scale` 是注意力分数的缩放系数。"
-                  "页按顺序放置（`ordered`）或打乱位置（`scrambled`）。",
-    "csa_decode": "`H`、`D` 是注意力头数和头宽度，`Hi`、`Di` 是检索用的头数和头宽度。"
-                  "`C` 是压缩缓存行数，`S` 记录压缩比例，`K` 是要取的缓存行数，"
-                  "`W` 是局部窗口长度。全量检索（`full`）搜索整个缓存，"
-                  "部分检索（`reindex`）从 `A` 个候选中选取，复用（`reuse`）直接使用已有的行号。"
-                  "复用的行号可以相邻（`clustered`）或均匀抽取（`uniform`）。",
-    "msa_prefill": "`Lq`、`Lk` 分别是查询和键值的序列长度，`Hq`、`Hkv` 是头数。"
-                   "`D` 和 `Di` 是注意力和检索的宽度，`S` 是每个块的 token 数，`K` 是选取的块数。",
-    "mhc": "`T` 是 token 数，`S` 是残差流条数，`D` 是每条流的宽度。"
-           "残差混合矩阵的两个轴依次是输入流和输出流。",
-    "add_rmsnorm": "返回归一化结果和更新后的残差。`M` 是行数，`D` 是每行的元素数，"
-                   "`epsilon` 是归一化时防止除零的小常数。",
-    "row_gather": "`R` 是总行数，`M` 是要取的行数，`D` 是每行的元素数。"
-                  "按顺序取行（`ordered`）、随机取行（`scrambled`）或反复取少数常用行（`hot`）。",
+    "gemm": "An `M × K` input and a `K × N` weight matrix produce an `M × N` output.",
+    "rmsnorm": "Each of the `M` rows has `D` elements. The kernel adds `epsilon` to the mean "
+               "square before taking the reciprocal square root.",
+    "ffn": "`T` counts tokens. `D` and `I` are the input and intermediate widths.",
+    "gqa_prefill": "`Lq` and `Lk` are the query and key/value sequence lengths. `Hq` query "
+                   "heads share `Hkv` key/value heads of width `D`. The mask allows each query "
+                   "to attend to its causal prefix with queries aligned to the end of the keys "
+                   "(`causal_suffix`) or to all keys (`full`).",
+    "paged_decode": "Each request has one query. `lengths` lists the cached token counts. "
+                    "The pool holds `pool_pages` pages of `P` tokens each in logical order "
+                    "(`ordered`) or a shuffled order (`scrambled`). `Hq` and `Hkv` count query "
+                    "and key/value heads of width `D`.",
+    "gdn": "`B` requests each contain `T` tokens. `Hk` and `Hv` count key and value heads. "
+           "`Dk` and `Dv` give their respective widths.",
+    "moe": "Each of the `T` tokens selects `K` of `E` experts. Routing distributes tokens "
+           "across experts (`balanced`) or concentrates them on a few experts (`hot`). "
+           "`D` and `I` are the input and intermediate widths.",
+    "w4a16": "The input has `M` rows and the output has `N` columns. Groups of `G` weights "
+             "along the reduction dimension `K` share quantization parameters.",
+    "conv2d": "`B` images have height `H`, width `W`, and `Ci` input channels. An `R × S` "
+              "kernel produces `Co` output channels. `stride`, `pad`, and `groups` specify "
+              "the stride, padding, and number of channel groups.",
+    "mla_decode": "`H` counts query heads. `R` and `Dr` are the latent and positional widths. "
+                  "`lengths` lists the cached token counts. The pool holds `pool_pages` pages "
+                  "of `P` tokens in logical order (`ordered`) or shuffled order (`scrambled`). "
+                  "`scale` multiplies the attention scores.",
+    "csa_decode": "Attention uses `H` heads of width `D`. The indexer uses `Hi` heads of "
+                  "width `Di`. The cache has `C` rows and compression ratio `S`. Attention "
+                  "combines `K` selected rows with a local window of `W` tokens. Selection "
+                  "searches the entire cache (`full`), searches `A` candidates (`reindex`), "
+                  "or reuses supplied row IDs (`reuse`). Reused IDs are contiguous "
+                  "(`clustered`) or sampled uniformly (`uniform`).",
+    "msa_prefill": "`Lq` and `Lk` are the query and key/value sequence lengths. `Hq` and "
+                   "`Hkv` count the corresponding heads. `D` and `Di` are the attention "
+                   "and indexer widths. Each query selects up to `K` blocks of `S` tokens.",
+    "mhc": "Each of the `T` tokens has `S` residual streams of width `D`. The mixing matrix "
+           "indexes the input stream first and the output stream second.",
+    "add_rmsnorm": "The kernel returns the normalized output and the updated residual. "
+                   "Each of the `M` rows has `D` elements. `epsilon` stabilizes normalization.",
+    "row_gather": "The kernel reads `M` rows of width `D` from a table of `R` rows. Indices "
+                  "select rows in order (`ordered`), at random (`scrambled`), or repeatedly "
+                  "from the first 64 rows (`hot`).",
 }
 BOARD_STATUS_NAMES = {
-    "batch_stopped": "该批因板卡或运行环境异常停止",
-    "cmodel_gate_missing_or_failed": "模拟器检查缺失或未通过",
-    "error": "执行异常",
-    "infrastructure_error": "板卡或运行环境异常",
-    "interrupted_unindexed": "采集进程中断",
-    "mutated_input": "输入被改动",
-    "unsupported": "后端不支持",
-    "worker_exit_failed": "执行进程失败",
-    "wrong_output": "板卡输出不符",
+    "batch_stopped": "Batch stopped after a device or runtime error",
+    "cmodel_gate_missing_or_failed": "CModel validation missing or failed",
+    "error": "Execution error",
+    "infrastructure_error": "Device or runtime error",
+    "interrupted_unindexed": "Worker interrupted before indexing",
+    "mutated_input": "Input modified",
+    "unsupported": "Unsupported by this backend",
+    "worker_exit_failed": "Worker exited unsuccessfully",
+    "wrong_output": "Incorrect device output",
 }
 
 
@@ -93,19 +101,24 @@ def inventory(cases):
     groups = {family: [] for family in definitions()["families"]}
     for case in cases.values():
         groups[case["family"]].append(case)
-    lines = ["# 算子输入配置", "",
-             "每行是一组输入尺寸、数据类型和算子参数。配置名与结果表中的名称相同，也可传给 `--case` 单独运行。"
-             "[时延结果](../docs/EVALUATIONS.md) · [尺寸选择依据](../docs/DESIGN.md#输入尺寸怎么确定)", "",
-             " · ".join(f"[{FAMILY_NAMES[family]}](#{family})" for family, group in groups.items() if group)]
+    lines = [
+        "# BM1690E workload catalog", "",
+        "Each case ID identifies a shape, data type, and set of operator parameters. "
+        "Pass the ID to `--case` or a section name to `--family`.",
+        "",
+        "[Run the benchmark](../README.md) · [Device latency](../docs/EVALUATIONS.md) · "
+        "[Workload selection](../docs/DESIGN.md#workload-selection)", "",
+        " · ".join(f"[{FAMILY_NAMES[family]}](#{family})" for family, group in groups.items() if group)
+    ]
     for family, group in groups.items():
         if not group:
             continue
         lines.extend(["", f"## {family}", "", SHAPE_NOTES[family], "",
-                      "| 配置名 | 输入尺寸和参数 | 数据类型 |", "| --- | --- | --- |"])
+                      "| Case ID | Shape and parameters | Data type |", "| --- | --- | --- |"])
         for case in group:
             precision = PRECISION_NAMES.get(case["precision"], case["precision"])
             lines.append(f"| `{case['id']}` | {geometry(case['shape'])} | {precision} |")
-    lines.extend(["", "尺寸和出处随输入清单保存。[输入清单](workloads.jsonl) · [输入和输出定义](definitions.json)"])
+    lines.extend(["", "[Workload shapes and sources](workloads.jsonl) · [Input and output definitions](definitions.json)"])
     return "\n".join(lines) + "\n"
 
 
@@ -364,23 +377,23 @@ def _status(row):
     notes = []
     completed = max((group.count("passed") for group in history), default=0)
     if completed:
-        notes.append(f"单批只完成 {completed}/{len(row['cmodel_statuses'])} 份输入")
+        notes.append(f"Only {completed} of {len(row['cmodel_statuses'])} seeds completed in one batch")
     failures = statuses - {"passed", "untested", "pending", "batch_stopped"}
     for status in sorted(failures):
         if status == "infrastructure_error" and row.get("pcie_worker_timeout_or_cleanup_failure"):
-            notes.append("上板任务超时或进程未退出")
+            notes.append("PCIe worker timed out or failed to exit")
         else:
             notes.append(BOARD_STATUS_NAMES.get(status, status))
     if not failures and "batch_stopped" in latest:
         notes.append(BOARD_STATUS_NAMES["batch_stopped"])
     if notes:
-        return f"缺测（{'、'.join(notes)}）"
+        return ", ".join(notes)
     model = set(row["cmodel_statuses"])
     if model == {"passed"}:
-        return "等待实板计时" if "pending" in latest else "尚未上板"
+        return "PCIe measurement pending" if "pending" in latest else "No PCIe run"
     if model - {"passed", "untested"}:
-        return "缺测（模拟器检查未通过）"
-    return "缺测（模拟器检查尚未完成）"
+        return "CModel validation failed"
+    return "CModel validation incomplete"
 
 
 def _paired_blocks(backends):
@@ -388,8 +401,12 @@ def _paired_blocks(backends):
     return tk.keys() & rv.keys()
 
 
-def render(result):
+def render(result, *, output_dir=None):
     """Show both backends for every configuration, including unfinished runs."""
+    # Redirected reports traditionally use paths relative to docs/EVALUATIONS.md.
+    base = output_dir if output_dir is not None else ROOT / "docs"
+    catalog = os.path.relpath(ROOT / "catalog/README.md", base)
+    design = os.path.relpath(ROOT / "docs/DESIGN.md", base)
     rows = result["rows"]
     coverage = result["coverage"]
     groups = {}
@@ -397,35 +414,37 @@ def render(result):
         group = groups.setdefault(row["family"], {})
         backends = group.setdefault((row["case"], row["schedule"]), {})
         backends[row["backend"]] = row
-    lines = ["# BM1690E 算子时延", "",
-             "每行是一组输入尺寸、数据类型和算子参数，列出 TileLang-TPU 两种后端在相同输入下的实板用时。"
-             "[输入配置](../catalog/README.md) · [计时方法](DESIGN.md#计时方法)"]
+    lines = [
+        "# BM1690E operator latency", "",
+        "Each row compares TPU-Kernel and RV Tensor (RV) on the same workload and schedule.",
+        "", f"[Workload catalog]({catalog}) · [Timing methodology]({design}#timing-methods)"
+    ]
     if coverage["board_dates"]:
         sdk = result["sdk"].removeprefix("ppl_v")
         environment = [f"PPL SDK {sdk}"]
         environment.extend(f"PCIe {link}" for link in coverage["monitored_pcie_links"])
-        environment.extend(f"TPU 主频 {clock} MHz" for clock in coverage["monitored_clocks_mhz"])
-        lines.extend(["", "测试环境为 " + "、".join(environment) + "。"])
+        environment.extend(f"{clock} MHz TPU clock" for clock in coverage["monitored_clocks_mhz"])
+        lines.extend(["", ", ".join(environment) + "."])
     scopes = {row["scope"] for row in rows}
-    unit, divisor = ("微秒", 1) if scopes == {"device"} else ("毫秒", 1000)
+    unit, divisor = ("µs", 1) if scopes == {"device"} else ("ms", 1000)
     for scope in sorted(scopes):
         lines.extend(["", SCOPE_NOTES[scope]])
     if any(not _paired_blocks(backends) for group in groups.values() for backends in group.values()):
-        lines.extend(["", "尚未在同一批次测完两种后端的配置，见表中的状态说明。"])
+        lines.extend(["", "Some cases lack a pair of measurements from the same batch. See the table for details."])
     mixed = len(scopes) > 1
-    scope_head = " 计时范围 |" if mixed else ""
+    scope_head = " Timing scope |" if mixed else ""
     scope_rule = " --- |" if mixed else ""
     for family, group in groups.items():
         lines.extend(["", f"## {FAMILY_NAMES[family]}", "",
-                      f"[输入尺寸和数据类型](../catalog/README.md#{family})"])
+                      f"[Shapes and data types]({catalog}#{family})"])
         if any(schedule == "wide_k" for _, schedule in group):
-            lines.extend(["", "部分矩阵尺寸测了两种分块。标有“K 分块 256”的配置，每块累加 256 项，其对应的默认配置每块累加 128 项。"])
-        lines.extend(["", f"| 配置名 |{scope_head} TPU-Kernel（{unit}） | RV（{unit}） |",
+            lines.extend(["", "For cases with two schedules, the default K tile spans 128 elements. The alternate tile spans 256."])
+        lines.extend(["", f"| Case ID |{scope_head} TPU-Kernel ({unit}) | RV ({unit}) |",
                       f"| --- |{scope_rule} ---: | ---: |"])
         for (case, schedule), backends in group.items():
             label = f"`{case}`"
             if schedule != "default":
-                label += f"（{SCHEDULE_NAMES[schedule]}）"
+                label += f" ({SCHEDULE_NAMES[schedule]})"
             tk, rv = (backends[backend] for backend in BACKEND_NAMES)
             tk_times, rv_times = (row.get("block_medians_us", {}) for row in (tk, rv))
             shared = _paired_blocks(backends)
@@ -435,7 +454,7 @@ def render(result):
                     latency = median(times[block] for block in shared)
                     cells.append(f"{latency / divisor:.3f}")
                 elif times:
-                    note = "（不同批次）" if tk_times and rv_times else ""
+                    note = " (different batches)" if tk_times and rv_times else ""
                     cells.append(f"{row['median_us'] / divisor:.3f}{note}")
                 else:
                     cells.append(_status(row))
@@ -452,12 +471,14 @@ def board_blocks(directory):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", nargs="?", type=Path)
-    parser.add_argument("--blocks", nargs="*", type=int, help="select board blocks; omit to read all blocks")
+    parser = argparse.ArgumentParser(prog="python -m tpu_benchmark.reporting", description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path, help="run directory passed to --out")
+    parser.add_argument("--blocks", nargs="*", type=int, help="select PCIe batch IDs (default: all batches)")
     format_group = parser.add_mutually_exclusive_group()
-    format_group.add_argument("--json", action="store_true")
-    format_group.add_argument("--catalog", action="store_true")
+    format_group.add_argument("--markdown", type=Path, metavar="FILE",
+                              help="save a Markdown report with links relative to FILE")
+    format_group.add_argument("--json", action="store_true", help="print results as JSON")
+    format_group.add_argument("--catalog", action="store_true", help="print the workload catalog as Markdown")
     format_group.add_argument("--paired", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     cases = workloads()
@@ -470,6 +491,8 @@ def main():
     result = measure(args.directory, cases, blocks)
     if args.json:
         print(json.dumps(result, indent=2, allow_nan=False))
+    elif args.markdown:
+        args.markdown.write_text(render(result, output_dir=args.markdown.parent), encoding="utf-8")
     else:
         print(render(result), end="")
 
