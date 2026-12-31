@@ -14,14 +14,15 @@ Search the issue tracker before opening a new report. Include:
 
 ## Set up the repository
 
-Follow the [installation guide](docs/get_started/Installation.md) for the TPU
-development environment. It uses the bundled TVM submodule, a Python virtual
-environment, and `./build_tpu.sh`.
+Follow [Build from source](docs/get_started/Installation.md#build-from-source)
+and [install the test dependencies](docs/get_started/Installation.md#install-test-dependencies).
+For changes that need kernel execution, set up the
+[PPL SDK](docs/get_started/Installation.md#set-up-the-ppl-sdk).
 
 ## Run tests and formatting
 
-Start with the tests closest to the modified code, then run the TPU test suite
-described in the project [README](README.md#development).
+Start with the tests closest to the modified code. The project README lists
+the [core TPU code generation tests](README.md#development).
 
 ```bash
 ./format.sh
@@ -30,6 +31,20 @@ described in the project [README](README.md#development).
 Run hardware cases through the staged CModel and PCIe process in the
 [TPU demo guide](tpu_demo/README.md). The PCIe runner serializes device access
 and stops at the first error.
+
+## Update documentation
+
+- Document lowering, code generation, and backend options in
+  [`docs/compiler/`](docs/compiler/index.md).
+- Keep runnable examples and their validation commands in
+  [`tpu_demo/`](tpu_demo/README.md), and benchmark workloads, procedures, and
+  results in [`tpu_benchmark/`](tpu_benchmark/README.md). Link to these
+  guides from the project README.
+- Check changed links and run changed commands from the directory indicated.
+  Record the checks in your pull request. When a command needs TPU hardware,
+  state the chip and runtime tested or report it as unverified.
+- For changes to the Sphinx documentation, build it and inspect the affected
+  pages. Follow the [documentation build guide](docs/README.md).
 
 ## Submit a pull request
 

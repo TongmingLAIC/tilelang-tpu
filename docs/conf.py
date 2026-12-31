@@ -1,26 +1,27 @@
-# -*- coding: utf-8 -*-
 import os
+import subprocess
 import sys
+from pathlib import Path
+from urllib.parse import quote, unquote
 
-# import tlcpack_sphinx_addon
+from docutils import nodes
+from sphinx import addnodes
 
 # -- General configuration ------------------------------------------------
 
-sys.path.insert(0, os.path.abspath("../tilelang"))
-sys.path.insert(0, os.path.abspath("../"))
+docs_root = Path(__file__).resolve().parent
+repo_root = docs_root.parent
+sys.path.insert(0, str(repo_root))
 
 autodoc_mock_imports = ["torch", "tilelang.language.ast", "tilelang.language.parser"]
 
 # General information about the project.
-project = "Tile Language <br>"
-author = "Tile Lang Contributors"
-copyright = "2025-2025, %s" % author
+project = "TileLang-TPU"
+author = "TileLang Contributors"
+copyright = f"2025, {author}"
 
 # Version information.
-
-# TODO: use the version from project metadata
-version = "0.1.0"
-release = "0.1.0"
+version = release = (repo_root / "VERSION").read_text(encoding="utf-8").strip()
 
 extensions = [
     "sphinx_tabs.tabs",
@@ -44,10 +45,9 @@ myst_enable_extensions = [
     "colon_fence",
     "deflist",
 ]
+myst_heading_anchors = 3
 
-redirects = {"get_started/try_out": "../index.html#getting-started"}
-
-source_suffix = [".md", ".rst"]
+redirects = {"get_started/try_out": "Installation.html"}
 
 language = "en"
 
@@ -68,33 +68,64 @@ templates_path = []
 
 html_static_path = ["_static"]
 
-footer_copyright = "© 2025-2025 Tile Language"
-footer_note = " "
 
+def checkout_ref():
+    for args in (["symbolic-ref", "--short", "HEAD"], ["rev-parse", "HEAD"]):
+        try:
+            return subprocess.check_output(["git", *args],
+                                           cwd=repo_root,
+                                           text=True,
+                                           stderr=subprocess.DEVNULL).strip()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    return "main"
+
+
+source_repository = "https://github.com/" + os.getenv("GITHUB_REPOSITORY",
+                                                      "TongmingLAIC/tilelang-tpu")
+source_ref = os.getenv("GITHUB_REF_NAME") or checkout_ref()
 html_theme_options = {
-    "light_logo": "img/logo-row.svg",
-    "dark_logo": "img/logo-row.svg",
+    "source_repository": source_repository,
+    "source_branch": source_ref,
+    "source_directory": "docs/",
 }
 
-header_links = [
-    ("Home", "https://github.com/tile-ai/tilelang"),
-    ("Github", "https://github.com/tile-ai/tilelang"),
-]
 
-html_context = {
-    "footer_copyright": footer_copyright,
-    "footer_note": footer_note,
-    "header_links": header_links,
-    "display_github": True,
-    "github_user": "tile-ai",
-    "github_repo": "tilelang",
-    "github_version": "main/docs/",
-    "theme_vcs_pageview_mode": "edit",
-    # "header_logo": "/path/to/logo",
-    # "header_logo_link": "",
-    # "version_selecter": "",
-}
+def link_repository_files(app, doctree):
+    """Render Markdown links outside the Sphinx source tree as GitHub links."""
+    link_types = (addnodes.pending_xref, addnodes.download_reference)
+    for node in doctree.findall(lambda node: isinstance(node, link_types)):
+        if node.get("reftype") != "myst":
+            continue
+        target = node["reftarget"]
+        if node.get("refdomain") == "doc":
+            # MyST stores document targets without their Markdown suffix.
+            path = docs_root / f"{target}.md"
+            fragment = node.get("reftargetid")
+        else:
+            path = Path(node.source).parent / unquote(target)
+            fragment = None
 
-# # add additional overrides
-# templates_path += [tlcpack_sphinx_addon.get_templates_path()]
-# html_static_path += [tlcpack_sphinx_addon.get_static_path()]
+        path = path.resolve()
+        if path.is_relative_to(docs_root):
+            continue
+        if not path.is_relative_to(repo_root) or not path.is_file():
+            continue
+        uri = f"{app.config.repository_file_url}/{quote(path.relative_to(repo_root).as_posix())}"
+        if fragment:
+            uri += f"#{fragment}"
+        node.replace_self(nodes.reference("", "", *node[0].children, refuri=uri))
+
+
+def hide_generated_api_edit_link(app, pagename, templatename, context, doctree):
+    if pagename.startswith("api/"):
+        context["theme_source_repository"] = ""
+
+
+def setup(app):
+    app.add_config_value("repository_file_url", f"{source_repository}/blob/{quote(source_ref)}",
+                         "env")
+    # Resolve these links before Sphinx collects downloadable files.
+    app.connect("doctree-read", link_repository_files, priority=400)
+    app.connect("html-page-context", hide_generated_api_edit_link)
+    return {"parallel_read_safe": True, "parallel_write_safe": True}

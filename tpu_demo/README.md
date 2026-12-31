@@ -11,7 +11,54 @@ experiments; their guarded numerical and device runners live under
 See [OP_MAPPING.md](./OP_MAPPING.md) for the complete public-op mapping,
 instruction selection, dtype matrix, and backend-specific restrictions.
 
+## List and run examples
+
+Follow the [CModel setup](../docs/get_started/Installation.md#run-a-kernel-in-cmodel).
+Run commands from the repository root with the configured Python environment active.
+Start by running the FP16 matmul from the [project quick start](../README.md#one-matmul-two-backends).
+
+```bash
+python -m tilelang.jit.tpu_cmodel \
+  --output-dir "$HOME/tmp/tilelang/demo-rv-$(date +%s%N)" -- \
+  python -m tpu_demo.run \
+  --case matmul.float16 \
+  --chip bm1690e \
+  --programming-model rv \
+  --runtime-mode cmodel
+```
+
+The example compares the result with PyTorch and reports `"status": "passed"`
+on success. Run `python -m tpu_demo.run` inside the CModel launcher with a fresh
+result directory. The launcher creates its temporary storage under `~/tmp/tilelang`.
+To validate the same case in CModel for both chips and then on a board, follow
+the [CModel and PCIe validation sequence](#cmodel-and-pcie-validation).
+
+List every case.
+
+```bash
+python testing/python/jit/tpu_demo_ops_matrix.py --list-cases
+```
+
+List RV Tensor cases.
+
+```bash
+python testing/python/jit/tpu_demo_ops_matrix.py \
+  --list-cases \
+  --programming-model rv
+```
+
 ## Operator support
+
+The [case registry](cases.py) includes the basic examples below as well as
+[Llama MLP](llama_mlp/llama_mlp.py), [paged attention](paged_attention/paged_attention.py),
+[GPTQ W4A16](gptq_w4a16/gptq_w4a16.py), [W8A16 dequantization](w8a16_dq/w8a16_dq.py),
+[W8A16 MLP](w8a16_mlp/w8a16_mlp.py), [MLA decode](mla_decode/mla_decode.py),
+and [MoE experts](moe_experts/moe_experts.py). For the RV GPTQ implementation,
+see the [dequantization notes (in Chinese)](LLAMA_OPERATOR_DEMO.md).
+
+Use the [case listing](#list-and-run-examples) to see every registered workload.
+Board validation requires passing CModel results and a successful run through
+the [supervised PCIe matrix](#cmodel-and-pcie-validation).
 
 | Operator | Default workload | FP16 | BF16 | FP32 | E4M3 | E5M2 | TPU-Kernel | RV Tensor |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -32,11 +79,12 @@ exponential, reciprocal square root, or sum reduction convert their FP8
 inputs to FP32, perform those independent primitive operations, and convert
 the result back. The examples do not use fused sigmoid or fused RoPE ops.
 
-The validated execution combinations are:
+The compiler supports BM1690 and BM1690E as PCIe targets. The supervised PCIe
+demo runner currently requires `--chip bm1690e`.
 
 | Target | TPU-Kernel CModel | TPU-Kernel PCIe | RV Tensor CModel | RV Tensor PCIe |
 | --- | --- | --- | --- | --- |
-| BM1690 | Yes | Not verified on this host | Not available | Not available |
+| BM1690 | Yes | Supported, unverified | Not available | Not available |
 | BM1690E | Yes | Yes | Yes | Yes |
 
 ## Kernel selection
@@ -100,47 +148,13 @@ program = build_matmul(
 )
 ```
 
-Builders only create TileLang programs. `tpu_demo.run.run_case` owns input
-generation, compilation, execution, and numerical comparison. The
-`tpu_demo.cases` registry is dependency-free and can be imported without
-loading a TPU runtime.
+In the [matmul kernel](matmul/matmul.py), `T.Kernel(..., is_cpu=True)` expresses
+the tile grid as serial loops without GPU thread bindings. The `tpu` target
+passed to `tilelang.lower` or `tilelang.compile` selects TPU code generation.
 
-## List and run examples
-
-Run commands from the repository root after completing the project
-installation.
-
-List every case:
-
-```bash
-python testing/python/jit/tpu_demo_ops_matrix.py --list-cases
-```
-
-List RV Tensor cases:
-
-```bash
-python testing/python/jit/tpu_demo_ops_matrix.py \
-  --list-cases \
-  --programming-model rv
-```
-
-Run one BM1690E RV CModel case:
-
-```bash
-python -m tilelang.jit.tpu_cmodel \
-  --output-dir "$HOME/tmp/tilelang/demo-rv-$(date +%s%N)" -- \
-  python -m tpu_demo.run \
-  --case matmul.float16 \
-  --chip bm1690e \
-  --programming-model rv \
-  --runtime-mode cmodel
-```
-
-`python -m tpu_demo.run` is intentionally CModel-only and must run inside the
-private CModel launcher. The launcher creates its temporary storage under
-`~/tmp/tilelang`; its result directory must not already exist. Use the
-supervised matrix runner for PCIe so board access remains serialized and
-health-checked.
+Builders create TileLang programs. `tpu_demo.run.run_case` generates inputs,
+compiles and executes the program, and checks the output. The
+`tpu_demo.cases` registry can be imported without loading a TPU runtime.
 
 ## Numerical contract
 
@@ -181,44 +195,102 @@ runner is `tpu_demo_ops_matrix.py`.
 
 ## CModel and PCIe validation
 
-Use a fresh output directory for every run. Validate BM1690 CModel first and
-then BM1690E CModel:
+### Validate FP16 matmul
+
+The matrix runner saves the two CModel summaries required for PCIe. Start
+with a clean Git worktree and a fresh output directory for each stage. Use
+the same commit, source files, and shared toolchain throughout. Each stage
+prints `MATRIX_OK <path>/summary.json` when all selected runs pass. Wait for
+this result before starting the next stage. If the commit, source files, or
+shared toolchain change, rerun both CModel stages in fresh output directories.
+For quick checks while editing, use the
+[single-case CModel command](#list-and-run-examples).
+
+The CModel launcher provides a private `/tmp` and starts the matrix runner in
+the launcher's output directory. Use the script's absolute path from the
+repository root. Inside each output directory, the runner writes
+`matrix/summary.json`.
+
+#### 1. Run BM1690 CModel with TPU-Kernel
 
 ```bash
-export TILELANG_TPU_DEMO_RUN="research/artifacts/demo-run"
+export TILELANG_TPU_DEMO_RUN="$HOME/tmp/tilelang/demo-matrix-$(date +%s%N)"
 
-python testing/python/jit/tpu_demo_ops_matrix.py \
+python -m tilelang.jit.tpu_cmodel \
+  --output-dir "${TILELANG_TPU_DEMO_RUN}/bm1690-cmodel" --timeout 300 -- \
+  python "$PWD/testing/python/jit/tpu_demo_ops_matrix.py" \
+  --case matmul.float16 \
   --runtime-mode cmodel \
   --chip bm1690 \
   --programming-model tpukernel \
-  --output-dir "${TILELANG_TPU_DEMO_RUN}/bm1690-cmodel"
-
-python testing/python/jit/tpu_demo_ops_matrix.py \
-  --runtime-mode cmodel \
-  --chip bm1690e \
-  --output-dir "${TILELANG_TPU_DEMO_RUN}/bm1690e-cmodel"
+  --output-dir matrix
 ```
 
-The BM1690E command runs TPU-Kernel and RV Tensor serially. Start PCIe only
-after both CModel stages pass:
+#### 2. Run BM1690E CModel with RV Tensor
+
+Use the same shell so the output path stays set.
+
+```bash
+python -m tilelang.jit.tpu_cmodel \
+  --output-dir "${TILELANG_TPU_DEMO_RUN}/bm1690e-cmodel" --timeout 300 -- \
+  python "$PWD/testing/python/jit/tpu_demo_ops_matrix.py" \
+  --case matmul.float16 \
+  --runtime-mode cmodel \
+  --chip bm1690e \
+  --programming-model rv \
+  --output-dir matrix
+```
+
+#### 3. Run supervised BM1690E PCIe with RV Tensor
+
+Continue after both CModel stages pass.
+First complete the [PCIe setup](../docs/get_started/Installation.md#run-kernels-over-pcie).
+The runner uses `tpu-smi` to check that device `0` is the only visible card and
+contains a single chip with `Active` status and `0%` utilization.
 
 ```bash
 python testing/python/jit/tpu_demo_ops_matrix.py \
+  --case matmul.float16 \
   --runtime-mode pcie \
   --chip bm1690e \
+  --programming-model rv \
   --device-id 0 \
   --allow-pcie \
   --allow-pcie-profile \
-  --all-pcie-cases \
-  --bm-cmodel-summary "${TILELANG_TPU_DEMO_RUN}/bm1690-cmodel/summary.json" \
-  --sg-cmodel-summary "${TILELANG_TPU_DEMO_RUN}/bm1690e-cmodel/summary.json" \
+  --bm-cmodel-summary "${TILELANG_TPU_DEMO_RUN}/bm1690-cmodel/matrix/summary.json" \
+  --sg-cmodel-summary "${TILELANG_TPU_DEMO_RUN}/bm1690e-cmodel/matrix/summary.json" \
   --output-dir "${TILELANG_TPU_DEMO_RUN}/bm1690e-pcie"
 ```
 
 The PCIe runner takes an exclusive device lock, checks board state before and
 after launches, and stops on the first compile, runtime, numerical, profiling,
-or health error. Raw instruction records do not require an optional decoder.
-Decoded per-instruction timing can be made mandatory with:
+or health error.
+
+### Expand to the full matrix
+
+Use a fresh `TILELANG_TPU_DEMO_RUN` for the wider run. Remove
+`--case matmul.float16` from both CModel commands and `--programming-model rv`
+from the BM1690E CModel command. BM1690E then runs TPU-Kernel and RV Tensor
+serially. The launcher's `--timeout 300` is for the single-case example.
+Increase the launcher timeout to cover the entire CModel stage when running
+the full matrix. Once both stages pass, the full PCIe command replaces
+`--case matmul.float16` with `--all-pcie-cases`, omits `--programming-model rv`,
+and uses the new summaries and the same PCIe acknowledgements.
+
+Use `--all-pcie-cases` only when every scheduled case is cleared for execution
+on the device. The registry includes RV GPTQ W4A16, whose DQ2 software fallback
+has only been validated in CModel. The example's UINT32 packing leaves the
+reported UINT8 global-I/O hangs unresolved. Review the
+[operator mapping](OP_MAPPING.md#packed-four-bit-dequantization)
+and [hardware notes](LLAMA_OPERATOR_DEMO.md#硬件限制及后续验收).
+
+### Profiling results
+
+CModel saves raw command dumps that PerfAI can process. On PCIe, TPUDNN
+records one kernel launch per case and the runner saves the raw records
+even when the vendor decoder is unavailable. See the
+[profiling implementation](../tilelang/jit/adapter/tpu_profiling.py) for details.
+To require decoded per-instruction timing on PCIe, add these flags.
 
 ```bash
 --require-decoded-timing \
@@ -226,4 +298,4 @@ Decoded per-instruction timing can be made mandatory with:
 --pcie-decoder-pythonpath /path/to/decoder/package
 ```
 
-One profiled execution is conformance evidence, not a performance benchmark.
+Use the [benchmark guide](../tpu_benchmark/README.md) for latency measurements.
