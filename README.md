@@ -150,6 +150,45 @@ PPL 1.7 compiler and CModel or PCIe runtime
 `codegen_rv` implement the two instruction interfaces. This keeps shared
 lowering rules in one place while making hardware-specific mappings explicit.
 
+### RV tensor register planning
+
+The BM1690E RV Tensor backend uses tensor registers (TRs) 8–15 for local tensor
+descriptors. Each descriptor contains a memory address, shape, strides, and data
+type. Both options default to `2`.
+
+| Mode | `tl.tpu_rv_loop_tr` | `tl.tpu_rv_tr_reuse` |
+| --- | --- | --- |
+| `0` | Disable loop descriptor hoisting | Disable descriptor reuse |
+| `1` | Hoist invariant descriptors in conflict-free original slots | Skip redundant descriptor writes to the same slot |
+| `2` | Allocate slots for loop-invariant descriptors | Also reassign slots based on descriptor lifetimes |
+
+Planning loop hoisting and descriptor reuse together requires both options to be
+`2`. The compiler emits ordinary descriptor setup wherever a safe register
+assignment is unavailable. With loop mode `1`, a loop body with pinned slots
+skips independent descriptor reuse.
+
+Use `(0, 0)` to isolate the effect of tensor register planning in benchmarks.
+The compiler skips FP32-to-FP32 scalar casts at every setting, including
+`(0, 0)`. A baseline for both changes requires the earlier compiler.
+
+Set these options through `tvm.transform.PassContext` for `tilelang.lower` or
+through `pass_configs` for `tilelang.compile`.
+
+```python
+import tilelang
+from tilelang import tvm
+
+target = "tpu -mcpu=bm1690e -tpu-programming-model=rv"
+config = {"tl.tpu_rv_loop_tr": 0, "tl.tpu_rv_tr_reuse": 0}
+
+with tvm.transform.PassContext(opt_level=3, config=config):
+    artifact = tilelang.lower(program, target=target, runtime_mode="cmodel")
+
+kernel = tilelang.compile(
+    program, out_idx=-1, target=target, runtime_mode="cmodel", pass_configs=config
+)
+```
+
 ## TPU Operations
 
 The TileLang DSL exposes portable TPU operations through the `T.ppl_*`
