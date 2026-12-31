@@ -25,6 +25,7 @@
 
 #include <tvm/runtime/logging.h>
 
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
@@ -233,6 +234,99 @@ void CodeGenTileLangTPU::EmitRVDescriptor(const std::string &tensor,
          << ");\n";
 }
 
+void CodeGenTileLangTPU::InitRVPlanner() {
+  auto lookup =
+      [this](const Buffer &buffer) -> std::optional<rv_tr::LocalDescriptor> {
+    const auto *var = buffer->data.get();
+    const auto name = var_idmap_.find(var);
+    const auto shape = descriptor_shape4_.find(var);
+    if (!buffer_addrs_.count(var) || name == var_idmap_.end() ||
+        shape == descriptor_shape4_.end()) {
+      return std::nullopt;
+    }
+    // Rank-two views are lowered as [1, rows, 1, columns].
+    const auto &dims = shape->second;
+    return rv_tr::LocalDescriptor{
+        name->second, RVDTypeName(buffer->dtype), {dims[1], dims[3]}};
+  };
+  rv_planner_.emplace(std::move(lookup));
+}
+
+rv_tr::Uses CodeGenTileLangTPU::EmitRVLoopPreheader(const ForNode *op) {
+  if (!rv_tr_step_) {
+    auto pins = rv_planner_->PlanLoop(op, true);
+    for (const auto &view : pins) {
+      EmitRVLocalView(view);
+    }
+    return pins;
+  }
+  // The enclosing sequence may already hold some of the invariant views.
+  rv_tr::Uses pins;
+  for (const auto &binding : *rv_tr_step_) {
+    auto &view = pins.emplace_back(binding.request);
+    view.reg = binding.slot;
+    if (binding.configure) {
+      EmitRVLocalView(view);
+    }
+  }
+  rv_tr_step_ = nullptr;
+  return pins;
+}
+
+void CodeGenTileLangTPU::EmitRVLocalView(const rv_tr::View &view) {
+  if (view.broadcast_to.empty()) {
+    EmitRVDescriptor(view.tensor, view.reg, false, view.dtype, view.aligned);
+    return;
+  }
+  // W broadcast uses the destination shape but the source address. A
+  // shape-(M,1) DMA descriptor for the same source cannot serve both uses.
+  const auto &src = view.tensor;
+  const auto &dst = view.broadcast_to;
+  PrintIndent();
+  stream << "rvt_tr(" << view.reg << ", PRECISION(" << view.dtype
+         << "), FP8TYPE(" << view.dtype << "), " << src
+         << ".addr, FREE_LAYOUT, (array4_t){.n=" << dst
+         << ".shape.n, .c=" << dst << ".shape.c, .h=" << dst
+         << ".shape.h, .w=" << dst << ".shape.w}, (int[4]){" << src
+         << ".stride.n, " << src << ".stride.c, " << src << ".stride.h, 0});\n";
+}
+
+const rv_tr::Binding &CodeGenTileLangTPU::RVBinding(int reg) const {
+  ICHECK(rv_tr_step_);
+  const auto &step = *rv_tr_step_;
+  auto it = std::find_if(step.begin(), step.end(), [&](const auto &binding) {
+    return binding.request.reg == reg;
+  });
+  ICHECK(it != step.end()) << "Missing RV TR operand " << reg;
+  return *it;
+}
+
+int CodeGenTileLangTPU::BindRVLocal(const std::string &tensor, int reg,
+                                    const std::string &dtype, bool aligned,
+                                    const std::string &broadcast_to) {
+  const rv_tr::View request{tensor, dtype, aligned, broadcast_to, reg};
+  if (rv_tr_step_) {
+    const auto &binding = RVBinding(reg);
+    ICHECK(binding.request.SameView(request) ||
+           (binding.request.tensor.empty() && binding.configure &&
+            binding.request.dtype == dtype && !aligned && broadcast_to.empty()))
+        << "RV TR plan and emitted view disagree for " << tensor;
+    if (binding.configure) {
+      auto view = request;
+      view.reg = binding.slot;
+      EmitRVLocalView(view);
+    }
+    return binding.slot;
+  }
+  if (!rv_pins_.empty()) {
+    if (auto slot = rv_planner_->PinnedSlot(rv_pins_, request)) {
+      return *slot;
+    }
+  }
+  EmitRVLocalView(request);
+  return reg;
+}
+
 void CodeGenTileLangTPU::EmitRVCopy(const std::string &src, bool src_is_global,
                                     const std::string &src_dtype,
                                     const std::string &dst, bool dst_is_global,
@@ -241,12 +335,21 @@ void CodeGenTileLangTPU::EmitRVCopy(const std::string &src, bool src_is_global,
   // be a sub-view whose logical width is smaller than its parent's physical
   // HW-aligned row, so recomputing an aligned stride from the region shape is
   // not generally correct.
-  const int src_register = src_is_global ? 32 : 8;
+  auto bind = [&](const std::string &tensor, int reg, bool global,
+                  const std::string &dtype) {
+    if (!global) {
+      return BindRVLocal(tensor, reg, dtype, false);
+    }
+    EmitRVDescriptor(tensor, reg, true, dtype, false);
+    return reg;
+  };
+  const int src_register =
+      bind(src, src_is_global ? 32 : rv_tr::kCopySrc, src_is_global, src_dtype);
   // A single-global-operand transfer can reuse GR32.  GR33 is only needed
   // when both endpoints are global and GR32 is already occupied by src.
-  const int dst_register = dst_is_global ? (src_is_global ? 33 : 32) : 9;
-  EmitRVDescriptor(src, src_register, src_is_global, src_dtype, false);
-  EmitRVDescriptor(dst, dst_register, dst_is_global, dst_dtype, false);
+  const int dst_reg =
+      dst_is_global ? (src_is_global ? 33 : 32) : rv_tr::kCopyDst;
+  const int dst_register = bind(dst, dst_reg, dst_is_global, dst_dtype);
 
   if (src_dtype != dst_dtype) {
     ICHECK(!src_is_global && !dst_is_global)
@@ -325,9 +428,9 @@ void CodeGenTileLangTPU::EmitRVMatrixCopy(const std::string &src,
 void CodeGenTileLangTPU::EmitRVFill(const std::string &dst, DataType dtype,
                                     double value) {
   const auto type = RVDTypeName(dtype);
-  EmitRVDescriptor(dst, 10, false, type, true);
+  const int reg = BindRVLocal(dst, rv_tr::kResult, type, true);
   EmitRVConstant(value, type);
-  stream << "rvt_cp(10, 1);\n";
+  stream << "rvt_cp(" << reg << ", 1);\n";
 }
 
 void CodeGenTileLangTPU::EmitRVGemm(const std::string &a, const std::string &b,
@@ -370,6 +473,7 @@ void CodeGenTileLangTPU::EmitRVGemm(const std::string &a, const std::string &b,
   ICHECK_LT(n, 1 << 16);
   ICHECK_LT(k, 1 << 16);
 
+  int ar = rv_tr::kLhs, br = rv_tr::kRhs, cr = rv_tr::kResult;
   if (is_fp32) {
     constexpr int64_t kElementsPerEU = 16;
     auto emit_matrix = [&](const std::string &tensor, int register_id,
@@ -387,9 +491,9 @@ void CodeGenTileLangTPU::EmitRVGemm(const std::string &a, const std::string &b,
     emit_matrix(b, 9, k, n);
     emit_matrix(c, 10, m, n);
   } else {
-    EmitRVDescriptor(a, 8, false, RVDTypeName(a_dtype), true);
-    EmitRVDescriptor(b, 9, false, RVDTypeName(b_dtype), true);
-    EmitRVDescriptor(c, 10, false, RVDTypeName(c_dtype), true);
+    ar = BindRVLocal(a, ar, RVDTypeName(a_dtype), true);
+    br = BindRVLocal(b, br, RVDTypeName(b_dtype), true);
+    cr = BindRVLocal(c, cr, RVDTypeName(c_dtype), true);
   }
   PrintIndent();
   stream << "rvt_cfg_satu(0, false);\n";
@@ -411,7 +515,8 @@ void CodeGenTileLangTPU::EmitRVGemm(const std::string &a, const std::string &b,
   } else {
     instruction = accumulate ? "rvt_fmm2a_nn" : "rvt_fmm2_nn";
   }
-  stream << instruction << "(10, 8, 9, 0, 0, 0);\n";
+  stream << instruction << "(" << cr << ", " << ar << ", " << br
+         << ", 0, 0, 0);\n";
 }
 
 void CodeGenTileLangTPU::EmitRVElementwise(
@@ -441,24 +546,11 @@ void CodeGenTileLangTPU::EmitRVElementwise(
          "current 2-D TileLang mapping";
   const bool rhs_w_broadcast = src1_shape != dst_shape;
 
-  EmitRVDescriptor(src0, 8, false, RVDTypeName(src0_dtype), true);
-  if (rhs_w_broadcast) {
-    // The BM1690E CModel does not expand a shape-(M,1) TR merely because the
-    // peer/output TR has width W. Describe the same storage as an (M,W) free
-    // view with zero W stride. This is a descriptor-only broadcast: no LMEM
-    // expansion, extra instruction, or out-of-bounds read is introduced.
-    PrintIndent();
-    stream << "rvt_tr(9, PRECISION(" << RVDTypeName(src1_dtype) << "), FP8TYPE("
-           << RVDTypeName(src1_dtype) << "), " << src1
-           << ".addr, FREE_LAYOUT, (array4_t){.n=" << dst
-           << ".shape.n, .c=" << dst << ".shape.c, .h=" << dst
-           << ".shape.h, .w=" << dst << ".shape.w}, (int[4]){" << src1
-           << ".stride.n, " << src1 << ".stride.c, " << src1
-           << ".stride.h, 0});\n";
-  } else {
-    EmitRVDescriptor(src1, 9, false, RVDTypeName(src1_dtype), true);
-  }
-  EmitRVDescriptor(dst, 10, false, RVDTypeName(dst_dtype), true);
+  const int lhs = BindRVLocal(src0, rv_tr::kLhs, RVDTypeName(src0_dtype), true);
+  const int rhs = BindRVLocal(src1, rv_tr::kRhs, RVDTypeName(src1_dtype), true,
+                              rhs_w_broadcast ? dst : "");
+  const int out =
+      BindRVLocal(dst, rv_tr::kResult, RVDTypeName(dst_dtype), true);
   PrintIndent();
   stream << "rvt_cfg_satu(0, false);\n";
   PrintIndent();
@@ -468,7 +560,8 @@ void CodeGenTileLangTPU::EmitRVElementwise(
     stream << "rvt_cfg_rsqrt_iter(3);\n";
   }
   PrintIndent();
-  stream << "rvt_f" << operation << "(10, 8, 9);\n";
+  stream << "rvt_f" << operation << "(" << out << ", " << lhs << ", " << rhs
+         << ");\n";
 }
 
 // Extended operations own their fixed registers until the completion fence.
@@ -484,10 +577,13 @@ void CodeGenTileLangTPU::EmitRVConstant(double value,
   } else {
     literal << std::scientific << std::setprecision(17) << value << "f";
   }
-  stream << "{\nscalar_t rv_scalar = {.f32 = " << literal.str() << "};\n"
-         << "rv_scalar = tpu_cast(rv_scalar, " << dtype
-         << ", DT_FP32, RM_HALF_TO_EVEN);\n"
-         << "uint64_t rv_bits = rv_scalar.u32;\n"
+  stream << "{\nscalar_t rv_scalar = {.f32 = " << literal.str() << "};\n";
+  // The .f32 initializer already supplies the bits consumed by an FP32 CR.
+  if (dtype != "DT_FP32") {
+    stream << "rv_scalar = tpu_cast(rv_scalar, " << dtype
+           << ", DT_FP32, RM_HALF_TO_EVEN);\n";
+  }
+  stream << "uint64_t rv_bits = rv_scalar.u32;\n"
          << "rvt_cr(1, PRECISION(" << dtype << "), "
          << (dtype == "DT_INT32" ? "SIGN(" : "FP8TYPE(") << dtype
          << "), &rv_bits);\n}\n";

@@ -52,6 +52,9 @@ CodeGenTileLangTPU::CodeGenTileLangTPU(std::string target_chip,
     : target_chip_(std::move(target_chip)),
       target_programming_model_(std::move(target_programming_model)) {
   restrict_keyword_ = "global_addr_t";
+  if (target_chip_ == "bm1690e" && target_programming_model_ == "rv") {
+    InitRVPlanner();
+  }
 }
 
 void CodeGenTileLangTPU::PrintFuncPrefix(std::ostream &) {}
@@ -143,6 +146,21 @@ static inline void __tilelang_store_i32(global_addr_t addr, int32_t value) {
   return CodeGenC::Finish();
 }
 
+void CodeGenTileLangTPU::VisitStmt_(const SeqStmtNode *op) {
+  if (!rv_planner_) {
+    return CodeGenC::VisitStmt_(op);
+  }
+  const auto plan = rv_planner_->PlanSequence(op, rv_pins_);
+  if (plan.empty()) {
+    return CodeGenC::VisitStmt_(op);
+  }
+  for (size_t i = 0; i < plan.size(); ++i) {
+    rv_tr_step_ = plan[i].empty() ? nullptr : &plan[i];
+    PrintStmt(op->seq[i]);
+    rv_tr_step_ = nullptr;
+  }
+}
+
 void CodeGenTileLangTPU::VisitStmt_(const tir::ForNode *op) {
   ICHECK(op->kind == tir::ForKind::kSerial ||
          op->kind == tir::ForKind::kUnrolled)
@@ -152,6 +170,7 @@ void CodeGenTileLangTPU::VisitStmt_(const tir::ForNode *op) {
       << " must be consumed by a target pass instead of being silently "
          "serialized";
 
+  auto pins = rv_planner_ ? EmitRVLoopPreheader(op) : rv_tr::Uses{};
   if (op->kind == tir::ForKind::kUnrolled) {
     PrintIndent();
     stream << "#pragma unroll\n";
@@ -159,7 +178,7 @@ void CodeGenTileLangTPU::VisitStmt_(const tir::ForNode *op) {
   std::string extent =
       PrintExpr(arith::Analyzer().Simplify(op->extent + op->min));
   PrintIndent();
-  std::string vid = AllocVarID(op->loop_var.get());
+  std::string vid = AllocTPUVarID(op->loop_var.get());
   std::string start = PrintExpr(op->min);
   stream << "for (";
   PrintType(op->loop_var.dtype(), stream);
@@ -168,7 +187,11 @@ void CodeGenTileLangTPU::VisitStmt_(const tir::ForNode *op) {
   int for_scope = BeginScope();
   loop_var_ranges_.push_back(
       {op->loop_var, Range::FromMinExtent(op->min, op->extent)});
+  // Only the preheader's invariant views are live at the back edge.
+  // Each iteration establishes its temporary bindings from scratch.
+  rv_pins_.swap(pins);
   PrintStmt(op->body);
+  rv_pins_.swap(pins);
   loop_var_ranges_.pop_back();
   this->EndScope(for_scope);
   PrintIndent();
@@ -916,10 +939,11 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
         }
         return range->min;
       };
-      auto process_copy = [&, this](const tl::RegionOp &src,
-                                    const Array<Range> &src_ranges,
-                                    const char *operand_name)
-          -> std::tuple<std::string, std::string, std::string> {
+      auto process_copy =
+          [&,
+           this](const tl::RegionOp &src, const Array<Range> &src_ranges,
+                 const char *operand_name,
+                 int reg) -> std::tuple<std::string, std::string, std::string> {
         auto src_buffer = src.GetBuffer();
         const std::string scope = src_buffer.scope();
         const bool is_local = tl::tpuv7::IsLocalMemoryScope(scope);
@@ -1018,8 +1042,13 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
           }
         }
         check_copy_bounds(src_buffer, src_ranges, operand_name);
-        std::string new_src_var =
-            name_supply_->FreshName(src_buffer->data->name_hint);
+        if (is_local && (rv_tr_step_ ? !RVBinding(reg).request.tensor.empty()
+                                     : !rv_pins_.empty())) {
+          // The planner proved a whole local view with a canonical address.
+          return std::make_tuple(src_id, scope,
+                                 TargetDTypeName(src_buffer->dtype));
+        }
+        std::string new_src_var = FreshCIdentifier(src_buffer->data->name_hint);
         std::string src_shape = Dim4Initializer(LowerRegionToDim4(src_ranges));
 
         std::string dtype = TargetDTypeName(src_buffer->dtype);
@@ -1096,9 +1125,9 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
             << Dim4Initializer(src_shape4)
             << ", destination=" << Dim4Initializer(dst_shape4);
         auto [src_var_id, src_scope, src_dtype] =
-            process_copy(src, src_ranges, "src");
+            process_copy(src, src_ranges, "src", rv_tr::kCopySrc);
         auto [dst_var_id, dst_scope, dst_dtype] =
-            process_copy(dst, dst_ranges, "dst");
+            process_copy(dst, dst_ranges, "dst", rv_tr::kCopyDst);
         auto is_fp8 = [](const std::string &dtype) {
           return dtype == "DT_FP8E4M3" || dtype == "DT_FP8E5M2";
         };
@@ -1391,14 +1420,14 @@ void CodeGenTileLangTPU::VisitStmt_(const LetStmtNode *op) {
     if (op->var.dtype() == DataType::Handle() &&
         handle_data_type_.count(op->var.get())) {
       PrintType(handle_data_type_.at(op->var.get()), stream);
-      stream << "* " << AllocVarID(op->var.get()) << " = (";
+      stream << "* " << AllocTPUVarID(op->var.get()) << " = (";
       PrintType(handle_data_type_.at(op->var.get()), stream);
       stream << "*)" << value << ";\n";
     } else {
       // Let bindings are scalar/pointer values. Local tensors are represented
       // only by Allocate-owned descriptors, never inferred from name hints.
       PrintType(op->var.dtype(), this->stream);
-      this->stream << ' ' << AllocVarID(op->var.get()) << " = " << value
+      this->stream << ' ' << AllocTPUVarID(op->var.get()) << " = " << value
                    << ";\n";
     }
   }
@@ -1411,13 +1440,21 @@ void CodeGenTileLangTPU::VisitStmt_(const AttrStmtNode *op) {
                 "attributes instead of silently discarding their semantics";
 }
 
-std::string CodeGenTileLangTPU::AllocLocalVarID(const tir::VarNode *v) {
-  std::string key = v->name_hint;
-  std::string vid = name_supply_->FreshName(key);
-  std::replace(vid.begin(), vid.end(), ':', '_');
-  std::replace(vid.begin(), vid.end(), '-', '_');
-  std::replace(vid.begin(), vid.end(), '.', '_');
-  return vid;
+std::string CodeGenTileLangTPU::FreshCIdentifier(std::string name_hint) {
+  // Reserve the emitted identifier, which also keys views in the RV TR planner.
+  std::replace(name_hint.begin(), name_hint.end(), ':', '_');
+  std::replace(name_hint.begin(), name_hint.end(), '-', '_');
+  std::replace(name_hint.begin(), name_hint.end(), '.', '_');
+  return name_supply_->FreshName(name_hint);
+}
+
+std::string CodeGenTileLangTPU::AllocTPUVarID(const tir::VarNode *var) {
+  ICHECK(!var_idmap_.count(var))
+      << "TPU code generation requires SSA form. Variable " << var->name_hint
+      << " was defined more than once.";
+  std::string id = FreshCIdentifier(var->name_hint);
+  var_idmap_[var] = id;
+  return id;
 }
 
 static inline std::string
@@ -1448,7 +1485,7 @@ void CodeGenTileLangTPU::VisitStmt_(const AllocateNode *op) {
   if (had_old_var) {
     old_var_id = old_var_it->second;
   }
-  std::string vid = AllocLocalVarID(buffer_var);
+  std::string vid = FreshCIdentifier(buffer_var->name_hint);
   var_idmap_[buffer_var] = vid;
 
   auto shape4 =

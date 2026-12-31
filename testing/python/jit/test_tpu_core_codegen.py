@@ -8,6 +8,8 @@ host that also has a PCIe TPU attached.
 """
 
 import os
+import re
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -131,6 +133,7 @@ def _overwrite_fp16_gemm():
 
 
 def _tpukernel_topk(length=257, k=11):
+
     @T.prim_func
     def kernel(Input: T.Tensor((length,), "float32"), Output: T.Tensor((k,), "float32"),
                Indices: T.Tensor((k,), "int32")):
@@ -232,6 +235,57 @@ def test_bm1690e_rv_selects_only_rv_tensor_instructions(bm1690e_sources):
     assert "tpu_bdc_fp_" not in source
 
 
+def test_rv_descriptor_names_remain_distinct_after_c_sanitization():
+    # Build residual TIR so the original Var names reach source codegen.
+    tir = tvm.tir
+    shape = (1, 32)
+    dtype = "float32"
+    pointer = tvm.ir.PointerType(tvm.ir.PrimType(dtype), "shared")
+    lhs = tir.decl_buffer(shape, dtype, data=tir.Var("a-b", pointer), scope="shared")
+    rhs = tir.decl_buffer(shape, dtype, data=tir.Var("a_b", pointer), scope="shared")
+    tile_slice = [tvm.ir.Range(0, 1), tvm.ir.Range(16, 32)]
+    operations = [
+        T.ppl_fill(lhs, tir.FloatImm(dtype, 1)),
+        T.ppl_fill(rhs, tir.FloatImm(dtype, 2)),
+        T.ppl_add(lhs, lhs, rhs),
+        T.ppl_copy(tir.BufferRegion(lhs, tile_slice), tir.BufferRegion(rhs, tile_slice)),
+    ]
+    body = tir.SeqStmt([tir.Evaluate(op) for op in operations])
+    scalar = tir.Var("a:b", dtype)
+    body = tir.LetStmt(scalar, tir.FloatImm(dtype, 0), body)
+    for buffer in (rhs, lhs):
+        body = tir.Allocate(buffer.data, dtype, shape, tir.IntImm("bool", 1), body)
+    name = "descriptor_name_collisions"
+    func = tir.PrimFunc([], body).with_attr("global_symbol", name)
+    for buffer, address in ((lhs, 0), (rhs, 128)):
+        func = func.with_attr(f"tilelang.tpu.lmem.address.{buffer.data.name}",
+                              tir.IntImm("int64", address))
+
+    codegen = tvm._ffi.get_global_func("target.build.tilelang_tpu")
+    target = tvm.target.Target(_tpu_target("bm1690e", "rv"))
+    source = codegen(tvm.IRModule({name: func}), target)
+
+    names = re.findall(r"__tilelang_tpu_tensor_info (\S+) =", source)
+    assert len(names) == len(set(names)) == 4
+    assert all(re.fullmatch(r"[a-zA-Z_]\w*", name) for name in names)
+    scalar_names = re.findall(r"^\s*float (\w+) =", source, re.MULTILINE)
+    assert len(scalar_names) == 1 and scalar_names[0] not in names
+    lhs_name, rhs_name, src_slice_name, dst_slice_name = names
+    assert re.search(rf"{lhs_name} = .*\.addr = 0,", source)
+    assert re.search(rf"{rhs_name} = .*\.addr = 128,", source)
+    assert re.search(rf"{src_slice_name} = .*\.addr = {lhs_name}\.addr \+", source)
+    assert re.search(rf"{dst_slice_name} = .*\.addr = {rhs_name}\.addr \+", source)
+
+    binding_pattern = (r"rvt_tr\((\d+), PRECISION\(DT_FP32\), "
+                       r"FP8TYPE\(DT_FP32\), (\w+)\.addr,")
+    bindings = {tensor: reg for reg, tensor in re.findall(binding_pattern, source)}
+    lhs_reg, rhs_reg = bindings[lhs_name], bindings[rhs_name]
+    assert lhs_reg != rhs_reg
+    assert re.findall(r"rvt_cp\((\d+), 1\);", source) == [lhs_reg, rhs_reg]
+    assert f"rvt_fadd({lhs_reg}, {lhs_reg}, {rhs_reg});" in source
+    assert f"rvt_dma_cp({bindings[dst_slice_name]}, {bindings[src_slice_name]});" in source
+
+
 def test_same_frontend_reaches_distinct_bm1690e_instruction_selectors(bm1690e_sources):
     tpukernel = bm1690e_sources["tpukernel"]
     rv = bm1690e_sources["rv"]
@@ -326,11 +380,19 @@ def test_global_to_global_copy_uses_system_memory_instruction():
 )
 def test_portable_copy_cases_select_the_expected_instruction_path(dtype, transfer, chip,
                                                                   programming_model):
-    source = tilelang.lower(
-        _portable_copy_program(dtype, transfer),
-        target=_tpu_target(chip, programming_model),
-        runtime_mode="cmodel",
-    ).kernel_source
+    # Preserve the original fixed-slot checks for the unoptimized RV local copy.
+    context = nullcontext()
+    if programming_model == "rv" and transfer == "local":
+        context = tvm.transform.PassContext(config={
+            "tl.tpu_rv_loop_tr": 0,
+            "tl.tpu_rv_tr_reuse": 0
+        })
+    with context:
+        source = tilelang.lower(
+            _portable_copy_program(dtype, transfer),
+            target=_tpu_target(chip, programming_model),
+            runtime_mode="cmodel",
+        ).kernel_source
     dtype_token = {"float16": "DT_FP16", "float32": "DT_FP32"}[dtype]
 
     if programming_model == "tpukernel":
