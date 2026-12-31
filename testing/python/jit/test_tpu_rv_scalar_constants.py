@@ -3,6 +3,9 @@
 """Source checks for RV constant materialization. The CLI runs one CModel kernel."""
 
 import argparse
+import math
+import re
+import struct
 from pathlib import Path
 
 import pytest
@@ -13,7 +16,6 @@ import tilelang.language as T
 from tilelang import tvm
 
 from test_tpu_rv_essential_ops import TARGET, make_kernel
-
 
 # Destination dtype, FP32 input value, and whether the SDK conversion is required.
 FILLS = {
@@ -32,8 +34,13 @@ FILLS = {
     "fp8-e4m3": ("e4m3_float8", 0.125, True),
     "fp8-e5m2": ("e5m2_float8", 0.125, True),
 }
-SDK_DTYPE = {"float32": "DT_FP32", "float16": "DT_FP16", "bfloat16": "DT_BFP16",
-             "e4m3_float8": "DT_FP8E4M3", "e5m2_float8": "DT_FP8E5M2"}
+SDK_DTYPE = {
+    "float32": "DT_FP32",
+    "float16": "DT_FP16",
+    "bfloat16": "DT_BFP16",
+    "e4m3_float8": "DT_FP8E4M3",
+    "e5m2_float8": "DT_FP8E5M2"
+}
 
 
 def fill_kernel(dtype, value):
@@ -53,24 +60,48 @@ def fill_kernel(dtype, value):
 def test_scalar_fill_conversion(case):
     dtype, value, needs_cast = FILLS[case]
     source = tilelang.lower(fill_kernel(dtype, value), target=TARGET).kernel_source
-    assert f"rvt_cr(1, PRECISION({SDK_DTYPE[dtype]})" in source
+    sdk_dtype = SDK_DTYPE[dtype]
+    materialization = re.search(
+        r"scalar_t (?P<scalar>\w+) = \{\.f32 = (?P<literal>[^}]+)\};\s*"
+        r"(?:(?P=scalar) = tpu_cast\((?P=scalar), (?P<cast>\w+), DT_FP32, RM_HALF_TO_EVEN\);\s*)?"
+        r"uint64_t (?P<bits>\w+) = (?P=scalar)\.u32;\s*"
+        rf"rvt_cr\(1, PRECISION\({sdk_dtype}\), FP8TYPE\({sdk_dtype}\), &(?P=bits)\);",
+        source,
+    )
+    assert materialization, source
+    assert materialization["cast"] == (sdk_dtype if needs_cast else None)
     assert source.count("tpu_cast(") == int(needs_cast)
+
+    literal = materialization["literal"]
+    special = {"INFINITY": math.inf, "(-INFINITY)": -math.inf, "NAN": math.nan}
+    if literal in special:
+        emitted = special[literal]
+    else:
+        assert literal.endswith("f")
+        emitted = float(literal[:-1])
+        assert math.isfinite(emitted)
+    if math.isnan(value):
+        # The C NAN macro may use a target-specific payload.
+        assert math.isnan(emitted)
+    else:
+        assert struct.pack("!f", emitted) == struct.pack("!f", value)
 
 
 def test_exp_converts_integer_constants_and_loads_fp32_constants_directly():
     source = tilelang.lower(make_kernel("exp"), target=TARGET).kernel_source
     assert "rvt_fmul(" in source
     assert "rvt_cr(1, PRECISION(DT_FP32)" in source
-    assert "tpu_cast(rv_scalar, DT_FP32, DT_FP32" not in source
-    assert source.count("tpu_cast(rv_scalar, DT_INT32, DT_FP32") == 2
+    conversions = re.findall(r"tpu_cast\(\w+, (\w+), (\w+),", source)
+    assert conversions.count(("DT_INT32", "DT_FP32")) == 2
+    assert ("DT_FP32", "DT_FP32") not in conversions
 
 
 def run_fill(case, save_bits, compare_bits):
     dtype, value, _ = FILLS[case]
     torch_dtype = {"e4m3_float8": "float8_e4m3fn", "e5m2_float8": "float8_e5m2"}.get(dtype, dtype)
     tilelang.disable_cache()
-    compiled = tilelang.compile(fill_kernel(dtype, value), out_idx=[0],
-                                target=TARGET, runtime_mode="cmodel")
+    compiled = tilelang.compile(
+        fill_kernel(dtype, value), out_idx=[0], target=TARGET, runtime_mode="cmodel")
     result = torch.empty((2, 17), dtype=getattr(torch, torch_dtype))
     result.view(torch.uint8).fill_(0x5A)
     compiled(result)

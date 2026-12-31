@@ -12,24 +12,35 @@ from tilelang import tvm
 
 from test_tpu_core_codegen import _portable_copy_program
 
-
-OPTION = "tl.tpu_rv_loop_tr"
+LOOP_OPTION = "tl.tpu_rv_loop_tr"
+REUSE_OPTION = "tl.tpu_rv_tr_reuse"
 
 
 def _source(kernel, mode=None, model="rv", *, reuse=None):
-    config = {} if mode is None else {OPTION: mode}
+    config = {} if mode is None else {LOOP_OPTION: mode}
     if reuse is not None:
-        config["tl.tpu_rv_tr_reuse"] = reuse
+        config[REUSE_OPTION] = reuse
     target = f"tpu -mcpu=bm1690e -tpu-programming-model={model}"
     with tvm.transform.PassContext(config=config):
         return tilelang.lower(kernel, target=target, runtime_mode="cmodel").kernel_source
 
 
-def _loop(source):
-    # Select the first serial loop.
-    match = re.search(r"for \(int32_t .*?\) \{\n(.*?)^\s*\}", source, re.M | re.S)
+def _block(source, header):
+    # Match the closing brace past nested statements and C initializers.
+    match = re.search(header, source, re.M)
     assert match, source
-    return source[:match.start()], match[1], source[match.end():]
+    start = match.end()
+    depth = 1
+    for brace in re.finditer(r"[{}]", source[start:]):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            close = start + brace.start()
+            return source[:match.start()], source[start:close], source[close + 1:]
+    pytest.fail(f"Unclosed block: {match[0]}")
+
+
+def _loop(source):
+    return _block(source, r"^[ \t]*for \(int32_t [^\n]+\) \{")
 
 
 @pytest.mark.parametrize(("dtype", "token"), [("float16", "DT_FP16"), ("float32", "DT_FP32")])
@@ -63,9 +74,10 @@ def test_local_copy_reuses_descriptors_across_dma_transfers(dtype, token):
 
 
 def _projection(sync=False):
+
     @T.prim_func
-    def kernel(A: T.Tensor((8, 83), "float16"), B: T.Tensor((83, 16), "float16"),
-               O: T.Tensor((8, 16), "float32")):
+    def kernel(A: T.Tensor((8, 83), "float16"), B: T.Tensor((83, 16), "float16"), O: T.Tensor(
+        (8, 16), "float32")):
         with T.Kernel(1, is_cpu=True):
             a = T.alloc_shared((8, 16), "float16")
             b = T.alloc_shared((16, 16), "float16")
@@ -90,8 +102,9 @@ def _projection(sync=False):
 
 
 @pytest.mark.parametrize(("mode", "setups"), [(0, 5), (1, 3), (2, 0)])
-def test_projection_reuses_local_views_but_refreshes_global_addresses(mode, setups):
-    before, body, after = _loop(_source(_projection(), mode, reuse=0))
+@pytest.mark.parametrize("reuse", [0, 1, 2])
+def test_projection_reuses_local_views_but_refreshes_global_addresses(mode, setups, reuse):
+    before, body, after = _loop(_source(_projection(), mode, reuse=reuse))
     assert before.count("rvt_fmm2_nn(") == 1
     assert body.count("rvt_tr(") == setups
     assert body.count("rvt_gr(") == 2
@@ -119,11 +132,17 @@ def test_projection_reuses_local_views_but_refreshes_global_addresses(mode, setu
         assert "DT_FP32" in views[dst]
 
 
+def test_rv_defaults_enable_loop_and_lifetime_reuse():
+    kernel = _projection()
+    assert _source(kernel) == _source(kernel, 2, reuse=2)
+
+
 @pytest.mark.parametrize("reuse", [0, 1, 2])
 def test_mhc_broadcast_is_distinct_from_the_scalar_dma_view(reuse):
+
     @T.prim_func
-    def mix(X: T.Tensor((4, 32), "bfloat16"), W: T.Tensor((4, 1), "float32"),
-            O: T.Tensor((1, 32), "float32")):
+    def mix(X: T.Tensor((4, 32), "bfloat16"), W: T.Tensor((4, 1), "float32"), O: T.Tensor(
+        (1, 32), "float32")):
         with T.Kernel(1, is_cpu=True):
             raw = T.alloc_shared((1, 32), "bfloat16")
             activation = T.alloc_shared((1, 32), "float32")
@@ -172,8 +191,10 @@ def test_sync_prevents_reuse_across_iterations():
 
 
 def _copy_columns():
+
     @T.prim_func
-    def copy_columns(A: T.Tensor((8, 64), "float16"), O: T.Tensor((8, 64), "float16")):
+    def copy_columns(A: T.Tensor((8, 64), "float16"), O: T.Tensor((8, 64), "float16"), P: T.Tensor(
+        (8, 16), "float16")):
         with T.Kernel(1, is_cpu=True):
             part = T.alloc_shared((8, 16), "float16")
             tile = T.alloc_shared((8, 64), "float16")
@@ -182,24 +203,32 @@ def _copy_columns():
             for i in T.serial(4):
                 T.ppl_copy(A[0, i * 16], part)
                 T.ppl_copy(part, tile[0, i * 16])
+            T.ppl_copy(part, P)
             T.ppl_copy(tile, O)
 
     return copy_columns
 
 
-def test_dynamic_local_column_address_stays_in_loop():
+def test_dynamic_local_column_address_stays_in_loop_and_views_are_rebuilt_on_exit():
     copy_columns = _copy_columns()
     baseline = _source(copy_columns, 0, reuse=0)
     assert "rvt_dma_cp(" in _loop(baseline)[1]
     assert _source(copy_columns, 2, reuse=0) == baseline
-    before, body, _ = _loop(_source(copy_columns, 2, reuse=2))
+    before, body, after = _loop(_source(copy_columns, 2, reuse=2))
     # The load and local copy share a pinned part. tile[0, i*16] stays fresh.
     assert body.count("rvt_tr(") == 1
     part = re.search(r"rvt_dma_ld\((\d+),", body)[1]
     dst, src = re.search(r"rvt_dma_cp\((\d+), (\d+)\)", body).groups()
     assert src == part and dst != src
-    assert f"rvt_tr({part}," in before and f"rvt_tr({dst}," in body
-    assert "tile.addr +" in body and "tile.stride.w" in body
+    assert re.search(rf"rvt_tr\({part}, [^\n]*\bpart\.addr,", before)
+    tile_slice = re.search(rf"rvt_tr\({dst}, [^\n]*\b(\w+)\.addr,", body)[1]
+    assert re.search(rf"\b{tile_slice} = .*tile\.addr \+ .*\(i \* 16\).*tile\.stride\.w", body)
+
+    # The partially pinned loop ends the region. Rebind both whole-tile views before the stores.
+    part_setup, part_store, tile_setup, tile_store, _ = re.split(r"rvt_dma_st\(\d+, (\d+)\);",
+                                                                 after)
+    assert re.search(rf"rvt_tr\({part_store}, [^\n]*\bpart\.addr,", part_setup)
+    assert re.search(rf"rvt_tr\({tile_store}, [^\n]*\btile\.addr,", tile_setup)
 
 
 def _pressure_kernel():
@@ -243,8 +272,9 @@ def test_pressure_reserves_temporary_slots_instead_of_dropping_the_loop_plan():
     # aligned views take turns in the scratch register on each iteration.
     assert before.count("rvt_tr(") == 10
     assert body.count("rvt_tr(") == 3
-    for out, lhs, rhs in re.findall(r"rvt_fadd\((\d+), (\d+), (\d+)\)", body):
-        assert out == lhs and out != rhs
+    adds = re.findall(r"rvt_fadd\((\d+), (\d+), (\d+)\)", body)
+    assert len(adds) == 4
+    assert all(out == lhs and out != rhs for out, lhs, rhs in adds)
 
 
 def test_rv_options_are_inactive_on_tpukernel():
@@ -256,6 +286,7 @@ def test_rv_options_are_inactive_on_tpukernel():
 
 
 def test_same_slot_then_lifetime_reuse_across_gemm_loop():
+
     @T.prim_func
     def projection(A: T.Tensor((1, 512), "bfloat16"), B: T.Tensor((512, 16), "bfloat16"),
                    O: T.Tensor((1, 16), "bfloat16")):
@@ -276,6 +307,7 @@ def test_same_slot_then_lifetime_reuse_across_gemm_loop():
 
     baseline, fixed, live = [_source(projection, 2, reuse=mode) for mode in range(3)]
     assert [src.count("rvt_tr(") for src in (baseline, fixed, live)] == [13, 10, 7]
+
     # Same-slot elimination must not change a single instruction operand.
     def commands(source):
         return re.findall(r"rvt_(?!tr\(|gr\().*?;", source)
@@ -285,10 +317,12 @@ def test_same_slot_then_lifetime_reuse_across_gemm_loop():
     assert before.count("rvt_tr(") == 5 and "rvt_tr(" not in body
     assert re.findall(r"rvt_dma_ld\((\d+),", before) == re.findall(r"rvt_dma_ld\((\d+),", body)
     assert re.search(r"rvt_fmm2_nn(.*)", before)[1] == re.search(r"rvt_fmm2a_nn(.*)", body)[1]
-    assert re.search(r"rvt_cvt_f2f\((\d+),", after)[1] == re.search(r"rvt_dma_st\(32, (\d+)", after)[1]
+    assert re.search(r"rvt_cvt_f2f\((\d+),", after)[1] == re.search(r"rvt_dma_st\(32, (\d+)",
+                                                                    after)[1]
 
 
 def _role_change():
+
     @T.prim_func
     def chain(A: T.Tensor((8, 32), "float32"), O: T.Tensor((8, 32), "float32")):
         with T.Kernel(1, is_cpu=True):
@@ -323,6 +357,7 @@ def test_reuse_without_loop_pass_and_sync_barrier():
 
 @pytest.mark.parametrize("reuse", [1, 2])
 def test_fixed_register_op_ends_reuse_region(reuse):
+
     @T.prim_func
     def chain(A: T.Tensor((1, 32), "float32"), O: T.Tensor((1, 32), "float32")):
         with T.Kernel(1, is_cpu=True):
@@ -346,12 +381,15 @@ def test_fixed_register_op_ends_reuse_region(reuse):
     assert reused.split("rvt_fmax(")[0].count("rvt_tr(") == (1 if reuse == 1 else 0)
 
 
-def test_invalid_reuse_option():
-    with pytest.raises(Exception, match="tl.tpu_rv_tr_reuse expects 0..2"):
-        _source(_projection(), 2, reuse=3)
+@pytest.mark.parametrize(("argument", "option"), [("mode", LOOP_OPTION), ("reuse", REUSE_OPTION)])
+@pytest.mark.parametrize("value", [-1, 3])
+def test_invalid_rv_option(argument, option, value):
+    with pytest.raises(tvm.error.InternalError, match=re.escape(f"{option} expects 0..2")):
+        _source(_projection(), **{argument: value})
 
 
 def test_nested_full_loop_preserves_outer_pins_and_data_flow():
+
     @T.prim_func
     def nested(A: T.Tensor((8, 32), "float32"), O: T.Tensor((2, 32), "float32")):
         with T.Kernel(1, is_cpu=True):
@@ -366,16 +404,21 @@ def test_nested_full_loop_preserves_outer_pins_and_data_flow():
                     T.ppl_add(total, total, x)
                 T.ppl_copy(total, O[i, 0])
 
-    source = _source(nested, 2, reuse=2)
-    before, outer, inner = source.split("for (int32_t ")
+    before, outer, after = _loop(_source(nested, 2, reuse=2))
+    prologue, inner, epilogue = _loop(outer)
     assert before.count("rvt_tr(") == 4
-    assert "rvt_tr(" not in outer + inner
-    assert "rvt_gr(" in inner and "rvt_dma_st(" in inner
-    total = re.search(r"rvt_cp\((\d+), 1\)", outer)[1]
+    assert "rvt_tr(" not in outer
+    assert "rvt_gr(" in inner and "rvt_dma_ld(" in inner
+    assert "rvt_dma_st(" not in inner and "rvt_dma_st(" not in after
+    total = re.search(r"rvt_cp\((\d+), 1\)", prologue)[1]
     assert f"rvt_fadd({total}, {total}," in inner
+    stored = re.search(r"rvt_dma_st\(\d+, (\d+)\);", epilogue)[1]
+    assert re.search(rf"rvt_tr\({total}, .*\btotal\.addr, HW_ALIGN_LAYOUT,", before)
+    assert re.search(rf"rvt_tr\({stored}, .*\btotal\.addr, FREE_LAYOUT,", before)
 
 
 def test_conditional_does_not_leak_bindings_to_join():
+
     @T.prim_func
     def branch(A: T.Tensor((3, 32), "float32"), O: T.Tensor((3, 32), "float32")):
         with T.Kernel(1, is_cpu=True):
@@ -386,14 +429,24 @@ def test_conditional_does_not_leak_bindings_to_join():
                 T.ppl_fill(y, 1.0)
                 if i == 1:
                     T.ppl_add(x, x, y)
+                else:
+                    T.ppl_max(y, y, x)
                 T.ppl_mul(x, x, y)
                 T.ppl_copy(x, O[i, 0])
 
     for mode in (1, 2):
-        source = _source(branch, 2, reuse=mode)
-        assert "if (" in source
-        join = source.split("rvt_fadd(")[1].split("rvt_fmul(")[0]
-        assert join.count("rvt_tr(") == (3 if mode == 1 else 2)
+        _, body, _ = _loop(_source(branch, 2, reuse=mode))
+        _, then_body, continuation = _block(body, r"^[ \t]*if \([^\n]+\) \{")
+        # TPU lowering can emit the else branch under the negated predicate.
+        _, else_body, join = _block(continuation, r"^\s*(?:else|if \([^\n]+\)) \{")
+        assert "rvt_fadd(" in then_body
+        assert "rvt_fmax(" in else_body
+        multiply = re.search(r"rvt_fmul\((\d+), (\d+), (\d+)\);", join)
+        out, lhs, rhs = multiply.groups()
+        setup = join[:multiply.start()]
+        assert setup.count("rvt_tr(") == (3 if mode == 1 else 2)
+        for reg, tensor in ((out, "x"), (lhs, "x"), (rhs, "y")):
+            assert re.search(rf"rvt_tr\({reg}, [^\n]*\b{tensor}\.addr, HW_ALIGN_LAYOUT,", setup)
 
 
 def test_pressure_evicts_the_farthest_next_use():
