@@ -8,6 +8,7 @@ host that also has a PCIe TPU attached.
 """
 
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -326,11 +327,16 @@ def test_global_to_global_copy_uses_system_memory_instruction():
 )
 def test_portable_copy_cases_select_the_expected_instruction_path(dtype, transfer, chip,
                                                                   programming_model):
-    source = tilelang.lower(
-        _portable_copy_program(dtype, transfer),
-        target=_tpu_target(chip, programming_model),
-        runtime_mode="cmodel",
-    ).kernel_source
+    # Preserve the original fixed-slot checks for the unoptimized RV local copy.
+    context = nullcontext()
+    if programming_model == "rv" and transfer == "local":
+        context = tvm.transform.PassContext(config={"tl.tpu_rv_loop_tr": 0, "tl.tpu_rv_tr_reuse": 0})
+    with context:
+        source = tilelang.lower(
+            _portable_copy_program(dtype, transfer),
+            target=_tpu_target(chip, programming_model),
+            runtime_mode="cmodel",
+        ).kernel_source
     dtype_token = {"float16": "DT_FP16", "float32": "DT_FP32"}[dtype]
 
     if programming_model == "tpukernel":

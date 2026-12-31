@@ -29,12 +29,14 @@
 #include <tvm/tir/expr.h>
 #include <tvm/tir/op.h>
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "rv_tr_planner.h"
 #include "target/source/codegen_c.h"
 
 namespace tvm {
@@ -48,6 +50,7 @@ public:
   // CodeGenC overrides required by the TPU source ABI.
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintExtraAttrs(const PrimFunc &f, std::ostream &os) final;
+  void VisitStmt_(const SeqStmtNode *op) final;
   void VisitStmt_(const ForNode *op) final;
   void PrintStorageSync(const CallNode *op) final;
   void PrintStorageScope(const std::string &scope,
@@ -90,6 +93,18 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  // Only the RV backend owns a planner. Bindings are scoped to one
+  // instruction or one loop body and never survive a function boundary.
+  std::optional<rv_tr::Planner> rv_planner_;
+  rv_tr::Uses rv_pins_;
+  const rv_tr::Step *rv_tr_step_{nullptr};
+  void InitRVPlanner();
+  rv_tr::Uses EmitRVLoopPreheader(const ForNode *op);
+  const rv_tr::Binding &RVBinding(int reg) const;
+  void EmitRVLocalView(const rv_tr::View &view);
+  int BindRVLocal(const std::string &tensor, int reg, const std::string &dtype,
+                  bool aligned, const std::string &broadcast_to = "");
+
   struct SemanticTensorOperand {
     const VarNode *data_var{nullptr};
     std::string descriptor;

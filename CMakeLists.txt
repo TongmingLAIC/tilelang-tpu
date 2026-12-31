@@ -117,6 +117,7 @@ tilelang_file_glob(GLOB TILE_LANG_SRCS
   src/target/codegen_tpu.cc
   src/target/codegen_tpukernel.cc
   src/target/codegen_rv.cc
+  src/target/rv_tr_planner.cc
   src/target/rt_mod_tpu.cc
 )
 
