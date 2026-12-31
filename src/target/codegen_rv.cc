@@ -235,8 +235,8 @@ void CodeGenTileLangTPU::EmitRVDescriptor(const std::string &tensor,
 }
 
 void CodeGenTileLangTPU::InitRVPlanner() {
-  auto lookup = [this](const Buffer &buffer)
-      -> std::optional<rv_tr::LocalDescriptor> {
+  auto lookup =
+      [this](const Buffer &buffer) -> std::optional<rv_tr::LocalDescriptor> {
     const auto *var = buffer->data.get();
     const auto name = var_idmap_.find(var);
     const auto shape = descriptor_shape4_.find(var);
@@ -246,8 +246,8 @@ void CodeGenTileLangTPU::InitRVPlanner() {
     }
     // Rank-two views are lowered as [1, rows, 1, columns].
     const auto &dims = shape->second;
-    return rv_tr::LocalDescriptor{name->second, RVDTypeName(buffer->dtype),
-                                  {dims[1], dims[3]}};
+    return rv_tr::LocalDescriptor{
+        name->second, RVDTypeName(buffer->dtype), {dims[1], dims[3]}};
   };
   rv_planner_.emplace(std::move(lookup));
 }
@@ -283,13 +283,12 @@ void CodeGenTileLangTPU::EmitRVLocalView(const rv_tr::View &view) {
   const auto &src = view.tensor;
   const auto &dst = view.broadcast_to;
   PrintIndent();
-  stream << "rvt_tr(" << view.reg << ", PRECISION(" << view.dtype << "), FP8TYPE("
-         << view.dtype << "), " << src
+  stream << "rvt_tr(" << view.reg << ", PRECISION(" << view.dtype
+         << "), FP8TYPE(" << view.dtype << "), " << src
          << ".addr, FREE_LAYOUT, (array4_t){.n=" << dst
          << ".shape.n, .c=" << dst << ".shape.c, .h=" << dst
          << ".shape.h, .w=" << dst << ".shape.w}, (int[4]){" << src
-         << ".stride.n, " << src << ".stride.c, " << src
-         << ".stride.h, 0});\n";
+         << ".stride.n, " << src << ".stride.c, " << src << ".stride.h, 0});\n";
 }
 
 const rv_tr::Binding &CodeGenTileLangTPU::RVBinding(int reg) const {
@@ -348,7 +347,8 @@ void CodeGenTileLangTPU::EmitRVCopy(const std::string &src, bool src_is_global,
       bind(src, src_is_global ? 32 : rv_tr::kCopySrc, src_is_global, src_dtype);
   // A single-global-operand transfer can reuse GR32.  GR33 is only needed
   // when both endpoints are global and GR32 is already occupied by src.
-  const int dst_reg = dst_is_global ? (src_is_global ? 33 : 32) : rv_tr::kCopyDst;
+  const int dst_reg =
+      dst_is_global ? (src_is_global ? 33 : 32) : rv_tr::kCopyDst;
   const int dst_register = bind(dst, dst_reg, dst_is_global, dst_dtype);
 
   if (src_dtype != dst_dtype) {
@@ -546,11 +546,9 @@ void CodeGenTileLangTPU::EmitRVElementwise(
          "current 2-D TileLang mapping";
   const bool rhs_w_broadcast = src1_shape != dst_shape;
 
-  const int lhs =
-      BindRVLocal(src0, rv_tr::kLhs, RVDTypeName(src0_dtype), true);
-  const int rhs =
-      BindRVLocal(src1, rv_tr::kRhs, RVDTypeName(src1_dtype), true,
-                  rhs_w_broadcast ? dst : "");
+  const int lhs = BindRVLocal(src0, rv_tr::kLhs, RVDTypeName(src0_dtype), true);
+  const int rhs = BindRVLocal(src1, rv_tr::kRhs, RVDTypeName(src1_dtype), true,
+                              rhs_w_broadcast ? dst : "");
   const int out =
       BindRVLocal(dst, rv_tr::kResult, RVDTypeName(dst_dtype), true);
   PrintIndent();

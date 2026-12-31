@@ -18,7 +18,8 @@
  */
 
 /*! \file target/rv_tr_planner.h
- *  \brief Plan compiler-owned local tensor registers for the BM1690E RV backend.
+ *  \brief Plan compiler-owned local tensor registers for the BM1690E RV
+ * backend.
  */
 #ifndef TVM_TL_TARGET_RV_TR_PLANNER_H_
 #define TVM_TL_TARGET_RV_TR_PLANNER_H_

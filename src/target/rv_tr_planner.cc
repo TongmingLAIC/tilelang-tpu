@@ -18,7 +18,8 @@
  */
 
 /*! \file target/rv_tr_planner.cc
- *  \brief Analyze RV descriptor uses and plan register bindings before emission.
+ *  \brief Analyze RV descriptor uses and plan register bindings before
+ * emission.
  */
 #include "rv_tr_planner.h"
 
@@ -39,7 +40,8 @@ namespace {
 // 0: original emission, 1: preserve unambiguous slots, 2: allocate views.
 constexpr const char *kRVLoopTR = "tl.tpu_rv_loop_tr";
 TVM_REGISTER_PASS_CONFIG_OPTION(kRVLoopTR, Integer);
-// 0: original emission, 1: eliminate same-slot writes, 2: also rename by lifetime.
+// 0: original emission, 1: eliminate same-slot writes, 2: also rename by
+// lifetime.
 constexpr const char *kRVTRReuse = "tl.tpu_rv_tr_reuse";
 TVM_REGISTER_PASS_CONFIG_OPTION(kRVTRReuse, Integer);
 
@@ -110,7 +112,8 @@ bool Planner::CollectUses(const Stmt &stmt, bool loop_only,
   }
   const auto *eval = stmt.as<EvaluateNode>();
   const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
-  if (!call || !call->op.same_as(builtin::call_extern()) || call->args.empty()) {
+  if (!call || !call->op.same_as(builtin::call_extern()) ||
+      call->args.empty()) {
     return false;
   }
   const auto *symbol = call->args[0].as<StringImmNode>();
@@ -125,7 +128,9 @@ bool Planner::CollectUses(const Stmt &stmt, bool loop_only,
       name == "tl.tpu.mul" || name == "tl.tpu.add" || name == "tl.tpu.sub" ||
       (!loop_only && (name == "tl.tpu.max" || name == "tl.tpu.div"));
   if ((!copy && !fill && !gemm && !elementwise) ||
-      call->args.size() != ((copy || fill) ? 3U : gemm ? 10U : 4U)) {
+      call->args.size() != ((copy || fill) ? 3U
+                            : gemm         ? 10U
+                                           : 4U)) {
     return false;
   }
   // copy(src, dst), gemm(A, B, C), elementwise(dst, lhs, rhs), fill(dst).
@@ -232,10 +237,9 @@ Uses Planner::PlanLoop(const ForNode *op, bool allow_partial) const {
   // Give arithmetic operands their usual slots first. In mode 1 leave
   // conflicting slots in the loop. In mode 2 pin each unique view to a
   // distinct TR, staying inside the TR8..15 range used by this backend.
-  std::stable_sort(requests.begin(), requests.end(),
-                   [](const auto &a, const auto &b) {
-                     return a.aligned > b.aligned;
-                   });
+  std::stable_sort(
+      requests.begin(), requests.end(),
+      [](const auto &a, const auto &b) { return a.aligned > b.aligned; });
   Uses plan;
   for (auto view : requests) {
     if (loop_mode_ == 1 &&
@@ -268,9 +272,10 @@ Uses Planner::PlanLoop(const ForNode *op, bool allow_partial) const {
 }
 
 std::optional<int> Planner::PinnedSlot(const Uses &pins,
-                                        const View &request) const {
+                                       const View &request) const {
   for (const auto &view : pins) {
-    if ((loop_mode_ == 2 || request.reg == view.reg) && view.SameView(request)) {
+    if ((loop_mode_ == 2 || request.reg == view.reg) &&
+        view.SameView(request)) {
       return view.reg;
     }
   }
