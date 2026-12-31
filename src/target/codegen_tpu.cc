@@ -178,7 +178,7 @@ void CodeGenTileLangTPU::VisitStmt_(const tir::ForNode *op) {
   std::string extent =
       PrintExpr(arith::Analyzer().Simplify(op->extent + op->min));
   PrintIndent();
-  std::string vid = AllocVarID(op->loop_var.get());
+  std::string vid = AllocTPUVarID(op->loop_var.get());
   std::string start = PrintExpr(op->min);
   stream << "for (";
   PrintType(op->loop_var.dtype(), stream);
@@ -939,10 +939,11 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
         }
         return range->min;
       };
-      auto process_copy = [&, this](const tl::RegionOp &src,
-                                    const Array<Range> &src_ranges,
-                                    const char *operand_name, int reg)
-          -> std::tuple<std::string, std::string, std::string> {
+      auto process_copy =
+          [&,
+           this](const tl::RegionOp &src, const Array<Range> &src_ranges,
+                 const char *operand_name,
+                 int reg) -> std::tuple<std::string, std::string, std::string> {
         auto src_buffer = src.GetBuffer();
         const std::string scope = src_buffer.scope();
         const bool is_local = tl::tpuv7::IsLocalMemoryScope(scope);
@@ -1047,8 +1048,7 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
           return std::make_tuple(src_id, scope,
                                  TargetDTypeName(src_buffer->dtype));
         }
-        std::string new_src_var =
-            name_supply_->FreshName(src_buffer->data->name_hint);
+        std::string new_src_var = FreshCIdentifier(src_buffer->data->name_hint);
         std::string src_shape = Dim4Initializer(LowerRegionToDim4(src_ranges));
 
         std::string dtype = TargetDTypeName(src_buffer->dtype);
@@ -1420,14 +1420,14 @@ void CodeGenTileLangTPU::VisitStmt_(const LetStmtNode *op) {
     if (op->var.dtype() == DataType::Handle() &&
         handle_data_type_.count(op->var.get())) {
       PrintType(handle_data_type_.at(op->var.get()), stream);
-      stream << "* " << AllocVarID(op->var.get()) << " = (";
+      stream << "* " << AllocTPUVarID(op->var.get()) << " = (";
       PrintType(handle_data_type_.at(op->var.get()), stream);
       stream << "*)" << value << ";\n";
     } else {
       // Let bindings are scalar/pointer values. Local tensors are represented
       // only by Allocate-owned descriptors, never inferred from name hints.
       PrintType(op->var.dtype(), this->stream);
-      this->stream << ' ' << AllocVarID(op->var.get()) << " = " << value
+      this->stream << ' ' << AllocTPUVarID(op->var.get()) << " = " << value
                    << ";\n";
     }
   }
@@ -1440,13 +1440,21 @@ void CodeGenTileLangTPU::VisitStmt_(const AttrStmtNode *op) {
                 "attributes instead of silently discarding their semantics";
 }
 
-std::string CodeGenTileLangTPU::AllocLocalVarID(const tir::VarNode *v) {
-  std::string key = v->name_hint;
-  std::string vid = name_supply_->FreshName(key);
-  std::replace(vid.begin(), vid.end(), ':', '_');
-  std::replace(vid.begin(), vid.end(), '-', '_');
-  std::replace(vid.begin(), vid.end(), '.', '_');
-  return vid;
+std::string CodeGenTileLangTPU::FreshCIdentifier(std::string name_hint) {
+  // Reserve the emitted identifier, which also keys views in the RV TR planner.
+  std::replace(name_hint.begin(), name_hint.end(), ':', '_');
+  std::replace(name_hint.begin(), name_hint.end(), '-', '_');
+  std::replace(name_hint.begin(), name_hint.end(), '.', '_');
+  return name_supply_->FreshName(name_hint);
+}
+
+std::string CodeGenTileLangTPU::AllocTPUVarID(const tir::VarNode *var) {
+  ICHECK(!var_idmap_.count(var))
+      << "TPU code generation requires SSA form. Variable " << var->name_hint
+      << " was defined more than once.";
+  std::string id = FreshCIdentifier(var->name_hint);
+  var_idmap_[var] = id;
+  return id;
 }
 
 static inline std::string
@@ -1477,7 +1485,7 @@ void CodeGenTileLangTPU::VisitStmt_(const AllocateNode *op) {
   if (had_old_var) {
     old_var_id = old_var_it->second;
   }
-  std::string vid = AllocLocalVarID(buffer_var);
+  std::string vid = FreshCIdentifier(buffer_var->name_hint);
   var_idmap_[buffer_var] = vid;
 
   auto shape4 =

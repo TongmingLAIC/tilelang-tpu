@@ -204,7 +204,8 @@ private:
 
   friend void PrintConst(const FloatImmNode *op, std::ostream &os,
                          CodeGenTileLangTPU *p);
-  std::string AllocLocalVarID(const tir::VarNode *v);
+  std::string FreshCIdentifier(std::string name_hint);
+  std::string AllocTPUVarID(const tir::VarNode *var);
   SemanticTensorOperand ParseWholeBufferRegion(const PrimExpr &expr,
                                                const std::string &context,
                                                int expected_access_mask,
